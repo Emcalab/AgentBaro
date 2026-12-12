@@ -1,0 +1,22 @@
+# Swift / Xcode / macOS
+.DS_Store
+.build/
+.swiftpm/
+*.xcodeproj/
+*.xcworkspace/
+DerivedData/
+dist/
+build/
+*.app
+*.dmg
+*.zip
+
+# Local runtime cache & secrets (never commit!)
+status.json
+*.log
+.env
+.env.*
+auth.json
+credentials.json
+*secret*
+*token*
