@@ -34,6 +34,7 @@
   - Runs on an in-app timer (**30 minutes** by default; configurable: 10m / 30m / 60m / Manual) — **no separate `cron` or `launchd` daemon** left behind when you quit or delete the app.
   - Uses native macOS `SMAppService` for optional Launch at Login.
 - **CLI-First Authentication**
+  - Claude Code is launched in a dedicated empty folder (`~/Library/Application Support/AgentBaro/ClaudeWorkspace`); on first run AgentBaro accepts Claude Code's folder-trust prompt for that folder only.
   - Relies on your local CLI login sessions (`claude`, `codex`, `agy`) — no passwords or browser cookies stored.
   - Shows clear install/login guides with one-click copy and Terminal launch when a CLI is not installed or signed in.
 
@@ -76,6 +77,7 @@ swift run UsageCoreCheck
 
 # Probe live local CLI status
 swift run UsageCoreCheck --live
+# (last Claude PTY screen + raw bytes: ~/Library/Application Support/AgentBaro/debug/claude-last.txt)
 
 # Build release .app bundle only
 ./scripts/build-app.sh

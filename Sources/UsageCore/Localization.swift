@@ -360,6 +360,23 @@ public enum L10n {
 
     public static func localizedWindowLabel(_ window: UsageWindow, _ lang: AppLanguage) -> String {
         let id = window.id
+        // Per-model Claude limits parsed from headers like "Current week (Fable only)"; label holds the model name.
+        if id.hasPrefix("claude-model-weekly-") {
+            switch lang {
+            case .en: return "Weekly (\(window.label))"
+            case .ko: return "주간 (\(window.label))"
+            case .ja: return "週間 (\(window.label))"
+            case .zh: return "每周限额 (\(window.label))"
+            }
+        }
+        if id.hasPrefix("claude-model-session-") {
+            switch lang {
+            case .en: return "Current Session (\(window.label))"
+            case .ko: return "현재 세션 (\(window.label))"
+            case .ja: return "現在のセッション (\(window.label))"
+            case .zh: return "当前会话 (\(window.label))"
+            }
+        }
         if id.contains("claude-session") || id.contains("demo-claude-5h") {
             switch lang {
             case .en: return "Current Session (5h)"
