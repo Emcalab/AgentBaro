@@ -6,12 +6,21 @@ public struct CommandResult: Sendable {
     public let stderr: String
     public let exitCode: Int32
     public let timedOut: Bool
+    /// Raw PTY bytes (decoded lossily) for interactive runs; empty for plain `run`.
+    public var rawOutput: String = ""
 
     public var combinedOutput: String {
         if stderr.isEmpty { return stdout }
         if stdout.isEmpty { return stderr }
         return stdout + "\n" + stderr
     }
+}
+
+/// What an interactive PTY session should do next (see `CommandRunner.runInteractivePTY`).
+public enum PTYAction: Sendable, Equatable {
+    case wait
+    case send(String)
+    case finish
 }
 
 public final class CommandRunner: Sendable {
@@ -166,19 +175,30 @@ public final class CommandRunner: Sendable {
         )
     }
 
-    /// Runs an interactive TUI CLI inside a pseudo-terminal (PTY), sends a slash command (e.g. "/usage"),
-    /// captures stripped output until `stopWhen` matches or timeout expires, then cleanly terminates the process.
+    /// Runs an interactive TUI CLI inside a pseudo-terminal (PTY).
+    ///
+    /// About every 100 ms `react` receives the screen as a person would see it (raw output replayed
+    /// through `TerminalScreen`) plus the elapsed seconds, and decides what to type next or when to stop.
+    /// When it returns `.finish` (or on timeout) the screen is captured, then the CLI is asked to quit
+    /// with `gracefulExitInput` before being terminated, so it can shut down cleanly.
     public func runInteractivePTY(
         executablePath: String,
         arguments: [String] = [],
-        initialDelaySeconds: TimeInterval = 1.6,
-        sendInput: String,
-        timeoutSeconds: TimeInterval = 10,
-        stopWhen: @Sendable (String) -> Bool
+        workingDirectory: URL? = nil,
+        rows: Int = 50,
+        cols: Int = 120,
+        timeoutSeconds: TimeInterval = 20,
+        gracefulExitInput: [String] = ["\u{1B}", "\u{03}", "\u{03}"],
+        react: (_ screen: String, _ elapsed: TimeInterval) -> PTYAction
     ) -> CommandResult {
         var masterFD: Int32 = -1
         var slaveFD: Int32 = -1
-        var winSize = winsize(ws_row: 40, ws_col: 120, ws_xpixel: 0, ws_ypixel: 0)
+        var winSize = winsize(
+            ws_row: UInt16(clamping: rows),
+            ws_col: UInt16(clamping: cols),
+            ws_xpixel: 0,
+            ws_ypixel: 0
+        )
 
         guard openpty(&masterFD, &slaveFD, nil, nil, &winSize) == 0 else {
             return CommandResult(
@@ -195,6 +215,9 @@ public final class CommandRunner: Sendable {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: executablePath)
         process.arguments = arguments
+        if let workingDirectory {
+            process.currentDirectoryURL = workingDirectory
+        }
         var env = enrichedEnvironment()
         env.removeValue(forKey: "NO_COLOR")
         process.environment = env
@@ -221,71 +244,88 @@ public final class CommandRunner: Sendable {
         close(slaveFD)
 
         var rawData = Data()
-        var buffer = [UInt8](repeating: 0, count: 4096)
+        var buffer = [UInt8](repeating: 0, count: 8192)
+        let bufferSize = buffer.count
+
+        func drain() {
+            while true {
+                let count = read(masterFD, &buffer, bufferSize)
+                if count > 0 {
+                    rawData.append(buffer, count: count)
+                } else {
+                    break
+                }
+            }
+        }
+
+        func sendText(_ text: String) {
+            let bytes = Array(text.utf8)
+            bytes.withUnsafeBufferPointer { pointer in
+                if let base = pointer.baseAddress {
+                    _ = Darwin.write(masterFD, base, pointer.count)
+                }
+            }
+        }
+
+        // Lossy decoding: a read can end in the middle of a multi-byte character (e.g. "█"),
+        // and a failable UTF-8 decode would turn the whole capture into "".
+        func currentScreen() -> String {
+            TerminalScreen.render(String(decoding: rawData, as: UTF8.self), rows: rows, cols: cols)
+        }
+
         let startTime = Date()
         let deadline = startTime.addingTimeInterval(timeoutSeconds)
-        var sentCommand = false
-        var timedOut = false
-        var matched = false
+        var finished = false
 
         while Date() < deadline {
-            // Drain any readable bytes from PTY master
             var pfd = pollfd(fd: masterFD, events: Int16(POLLIN), revents: 0)
             let pollRes = poll(&pfd, 1, 100)
-            if pollRes > 0 && (pfd.revents & Int16(POLLIN)) != 0 {
-                while true {
-                    let count = read(masterFD, &buffer, buffer.count)
-                    if count > 0 {
-                        rawData.append(buffer, count: count)
-                    } else {
-                        break
-                    }
+            if pollRes > 0 {
+                if (pfd.revents & Int16(POLLIN)) != 0 {
+                    drain()
+                } else if (pfd.revents & Int16(POLLHUP)) != 0 {
+                    usleep(20_000)
                 }
             }
 
-            let stripped = ANSIStripper.strip(String(data: rawData, encoding: .utf8) ?? "")
-
-            if !sentCommand && Date().timeIntervalSince(startTime) >= initialDelaySeconds {
-                if let payload = sendInput.data(using: .utf8) {
-                    payload.withUnsafeBytes { ptr in
-                        if let base = ptr.baseAddress {
-                            _ = write(masterFD, base, payload.count)
-                        }
-                    }
-                }
-                sentCommand = true
-            }
-
-            if sentCommand && stopWhen(stripped) {
-                matched = true
-                // Allow a brief grace moment for the last lines of the table/card to flush
-                Thread.sleep(forTimeInterval: 0.35)
-                while true {
-                    let count = read(masterFD, &buffer, buffer.count)
-                    if count > 0 {
-                        rawData.append(buffer, count: count)
-                    } else {
-                        break
-                    }
-                }
+            switch react(currentScreen(), Date().timeIntervalSince(startTime)) {
+            case .wait:
                 break
+            case .send(let text):
+                sendText(text)
+            case .finish:
+                finished = true
             }
 
-            if !process.isRunning {
+            if finished || !process.isRunning {
                 break
             }
         }
 
-        if !matched && process.isRunning {
-            timedOut = Date() >= deadline
-        }
+        let timedOut = !finished && process.isRunning && Date() >= deadline
 
-        // Politely send Ctrl+C then terminate if still running
-        var ctrlC: UInt8 = 0x03
-        _ = write(masterFD, &ctrlC, 1)
+        // Let the last frame flush, then capture the screen before the exit keys change it.
+        Thread.sleep(forTimeInterval: 0.25)
+        drain()
+        let finalScreen = currentScreen()
+
+        // Ask the CLI to quit on its own first. Killing Claude Code mid-render makes it disable its
+        // fullscreen renderer on this machine ("didn't finish starting last time").
+        if process.isRunning {
+            for key in gracefulExitInput {
+                sendText(key)
+                Thread.sleep(forTimeInterval: 0.15)
+                drain()
+            }
+            let exitDeadline = Date().addingTimeInterval(2.5)
+            while process.isRunning && Date() < exitDeadline {
+                drain()
+                Thread.sleep(forTimeInterval: 0.05)
+            }
+        }
         if process.isRunning {
             process.terminate()
-            Thread.sleep(forTimeInterval: 0.2)
+            Thread.sleep(forTimeInterval: 0.3)
             if process.isRunning {
                 kill(process.processIdentifier, SIGKILL)
             }
@@ -293,13 +333,38 @@ public final class CommandRunner: Sendable {
         process.waitUntilExit()
         close(masterFD)
 
-        let finalOutput = ANSIStripper.strip(String(data: rawData, encoding: .utf8) ?? "")
         return CommandResult(
-            stdout: finalOutput,
+            stdout: finalScreen,
             stderr: "",
             exitCode: process.terminationStatus,
-            timedOut: timedOut
+            timedOut: timedOut,
+            rawOutput: String(decoding: rawData, as: UTF8.self)
         )
+    }
+
+    /// Convenience wrapper: waits `initialDelaySeconds`, types `sendInput`, then stops once `stopWhen`
+    /// matches the rendered screen (or on timeout).
+    public func runInteractivePTY(
+        executablePath: String,
+        arguments: [String] = [],
+        initialDelaySeconds: TimeInterval = 1.6,
+        sendInput: String,
+        timeoutSeconds: TimeInterval = 10,
+        stopWhen: @Sendable (String) -> Bool
+    ) -> CommandResult {
+        var sent = false
+        return runInteractivePTY(
+            executablePath: executablePath,
+            arguments: arguments,
+            timeoutSeconds: timeoutSeconds
+        ) { screen, elapsed in
+            if !sent {
+                guard elapsed >= initialDelaySeconds else { return .wait }
+                sent = true
+                return .send(sendInput)
+            }
+            return stopWhen(screen) ? .finish : .wait
+        }
     }
 
     private func discoveredNodeManagerBinDirs(home: String) -> [String] {
