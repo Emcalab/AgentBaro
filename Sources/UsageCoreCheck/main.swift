@@ -48,6 +48,7 @@ struct UsageCoreCheckMain {
 
         let tests: [(String, () async throws -> Void)] = [
             ("ANSIStripper removes color and cursor codes", testANSIStripper),
+            ("Codex app-server JSON-RPC parses live limits and reset coupons", testCodexAppServerRateLimits),
             ("Codex session JSONL parses rate limits and credits", testCodexSessionJSONL),
             ("Codex CLI status converts left percentage to used percentage", testCodexCLIStatus),
             ("Claude usage parser extracts windows and extra credits", testClaudeUsage),
@@ -63,7 +64,7 @@ struct UsageCoreCheckMain {
             ("CacheStore atomic save and load round-trip", testCacheStoreRoundTrip),
             ("UsageCollector preserves stale cache on transient error", testStaleCacheFallback),
             ("Localization returns distinct strings across languages", testLocalization),
-            ("AppMetadata exposes v1.0.0 and MIT License", testAppMetadata)
+            ("AppMetadata exposes v1.0.1 and MIT License", testAppMetadata)
         ]
 
         var passed = 0
@@ -83,6 +84,24 @@ struct UsageCoreCheckMain {
     static func testANSIStripper() throws {
         let raw = "\u{001B}[32mCurrent session\u{001B}[0m: \u{001B}[1;33m42% used\u{001B}[0m\r\n"
         try assertEqual(ANSIStripper.strip(raw), "Current session: 42% used\n", "ANSI strip")
+    }
+
+    static func testCodexAppServerRateLimits() throws {
+        let rpcJSON = """
+        {"id":2,"result":{"rateLimits":{"limitId":"codex","primary":{"usedPercent":100,"windowDurationMins":300,"resetsAt":1797687403},"secondary":{"usedPercent":46,"windowDurationMins":10080,"resetsAt":1798141011},"credits":{"hasCredits":false,"unlimited":false,"balance":"0"},"planType":"plus"},"rateLimitResetCredits":{"availableCount":1,"credits":[{"status":"available","title":"Full reset (Weekly + 5 hr)","expiresAt":1798261007}]}}}
+        """
+        let parsed = CodexParser.parseAppServerRateLimits(rpcJSON)
+        try assertTrue(parsed != nil, "parsed != nil")
+        try assertEqual(parsed?.planName, "Plus", "planName")
+        try assertEqual(parsed?.windows.count, 2, "windows count")
+        try assertEqual(parsed?.windows[0].usedPercent, 100, "primary 100%")
+        try assertEqual(parsed?.windows[1].usedPercent, 46, "secondary 46%")
+        try assertEqual(parsed?.credit?.label, "reset-coupon", "coupon label")
+        try assertTrue(parsed?.credit?.balanceText.contains("1x Full reset") == true, "coupon summary")
+        if let credit = parsed?.credit {
+            try assertTrue(L10n.localizedCredit(credit, .en).hasPrefix("Free Reset Coupon:"), "en coupon")
+            try assertTrue(L10n.localizedCredit(credit, .ko).hasPrefix("무료 리셋 쿠폰:"), "ko coupon")
+        }
     }
 
     static func testCodexSessionJSONL() throws {
@@ -388,7 +407,7 @@ struct UsageCoreCheckMain {
 
     static func testAppMetadata() throws {
         try assertEqual(AppMetadata.appName, "AgentBaro", "appName")
-        try assertEqual(AppMetadata.version, "1.0.0", "version")
+        try assertEqual(AppMetadata.version, "1.0.1", "version")
         try assertEqual(AppMetadata.author, "Emcalab", "author")
         try assertEqual(AppMetadata.licenseName, "MIT License", "license")
         try assertTrue(AppMetadata.mitLicenseText.contains("Copyright (c) 2026 Emcalab"), "mit copyright")

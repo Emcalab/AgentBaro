@@ -347,6 +347,7 @@ public final class CommandRunner: Sendable {
     public func runInteractivePTY(
         executablePath: String,
         arguments: [String] = [],
+        workingDirectory: URL? = nil,
         initialDelaySeconds: TimeInterval = 1.6,
         sendInput: String,
         timeoutSeconds: TimeInterval = 10,
@@ -356,6 +357,7 @@ public final class CommandRunner: Sendable {
         return runInteractivePTY(
             executablePath: executablePath,
             arguments: arguments,
+            workingDirectory: workingDirectory,
             timeoutSeconds: timeoutSeconds
         ) { screen, elapsed in
             if !sent {
@@ -365,6 +367,139 @@ public final class CommandRunner: Sendable {
             }
             return stopWhen(screen) ? .finish : .wait
         }
+    }
+
+    /// Runs a stdio JSON-RPC server command, sends newline-delimited JSON messages, and stops as soon
+    /// as a response matching `responseID` is received on stdout (or on timeout).
+    public func runJSONRPC(
+        executablePath: String,
+        arguments: [String],
+        requests: [String],
+        responseID: Int,
+        workingDirectory: URL? = nil,
+        timeoutSeconds: TimeInterval = 10
+    ) -> CommandResult {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: executablePath)
+        process.arguments = arguments
+        process.environment = enrichedEnvironment()
+        if let workingDirectory {
+            process.currentDirectoryURL = workingDirectory
+        }
+
+        let stdinPipe = Pipe()
+        let stdoutPipe = Pipe()
+        let stderrPipe = Pipe()
+        process.standardInput = stdinPipe
+        process.standardOutput = stdoutPipe
+        process.standardError = stderrPipe
+
+        do {
+            try process.run()
+        } catch {
+            return CommandResult(
+                stdout: "",
+                stderr: "Failed to launch \(executablePath): \(error.localizedDescription)",
+                exitCode: -1,
+                timedOut: false
+            )
+        }
+
+        let inFD = stdinPipe.fileHandleForWriting.fileDescriptor
+        let outFD = stdoutPipe.fileHandleForReading.fileDescriptor
+        let errFD = stderrPipe.fileHandleForReading.fileDescriptor
+        _ = fcntl(inFD, F_SETNOSIGPIPE, 1)
+        _ = fcntl(outFD, F_SETFL, fcntl(outFD, F_GETFL) | O_NONBLOCK)
+        _ = fcntl(errFD, F_SETFL, fcntl(errFD, F_GETFL) | O_NONBLOCK)
+
+        // Write newline-delimited JSON-RPC messages sequentially (SIGPIPE-safe if CLI exits early)
+        for req in requests {
+            if let data = (req + "\n").data(using: .utf8) {
+                _ = try? stdinPipe.fileHandleForWriting.write(contentsOf: data)
+            }
+        }
+
+        var stdoutData = Data()
+        var stderrData = Data()
+        var buffer = [UInt8](repeating: 0, count: 8192)
+        let bufferSize = buffer.count
+        let deadline = Date().addingTimeInterval(timeoutSeconds)
+        var matchedLine: String?
+
+        func drain(_ fd: Int32, into data: inout Data) {
+            while true {
+                let count = read(fd, &buffer, bufferSize)
+                if count > 0 {
+                    data.append(buffer, count: count)
+                } else {
+                    break
+                }
+            }
+        }
+
+        func findMatchingResponseLine(in data: Data) -> String? {
+            let text = String(decoding: data, as: UTF8.self)
+            for rawLine in text.split(whereSeparator: \.isNewline) {
+                let line = String(rawLine).trimmingCharacters(in: .whitespacesAndNewlines)
+                guard line.hasPrefix("{"),
+                      let lineData = line.data(using: .utf8),
+                      let json = try? JSONSerialization.jsonObject(with: lineData) as? [String: Any] else {
+                    continue
+                }
+                if let idNum = json["id"] as? Int, idNum == responseID {
+                    return line
+                }
+                if let idStr = json["id"] as? String, idStr == String(responseID) {
+                    return line
+                }
+            }
+            return nil
+        }
+
+        while Date() < deadline {
+            var pfds = [
+                pollfd(fd: outFD, events: Int16(POLLIN), revents: 0),
+                pollfd(fd: errFD, events: Int16(POLLIN), revents: 0)
+            ]
+            _ = poll(&pfds, 2, 100)
+            drain(outFD, into: &stdoutData)
+            drain(errFD, into: &stderrData)
+
+            if let found = findMatchingResponseLine(in: stdoutData) {
+                matchedLine = found
+                break
+            }
+            if !process.isRunning {
+                drain(outFD, into: &stdoutData)
+                drain(errFD, into: &stderrData)
+                matchedLine = findMatchingResponseLine(in: stdoutData)
+                break
+            }
+        }
+
+        let timedOut = matchedLine == nil && process.isRunning && Date() >= deadline
+
+        try? stdinPipe.fileHandleForWriting.close()
+        if process.isRunning {
+            process.terminate()
+            let exitDeadline = Date().addingTimeInterval(0.8)
+            while process.isRunning && Date() < exitDeadline {
+                Thread.sleep(forTimeInterval: 0.05)
+            }
+            if process.isRunning {
+                kill(process.processIdentifier, SIGKILL)
+            }
+        }
+        process.waitUntilExit()
+
+        let finalStdout = matchedLine ?? String(decoding: stdoutData, as: UTF8.self)
+        let finalStderr = String(decoding: stderrData, as: UTF8.self)
+        return CommandResult(
+            stdout: finalStdout,
+            stderr: finalStderr,
+            exitCode: process.terminationStatus,
+            timedOut: timedOut
+        )
     }
 
     private func discoveredNodeManagerBinDirs(home: String) -> [String] {
