@@ -462,7 +462,14 @@ public enum L10n {
 
     public static func localizedCredit(_ credit: CreditInfo, _ lang: AppLanguage) -> String {
         let label: String
-        if credit.label.contains("보너스") || credit.label.lowercased().contains("extra") {
+        if credit.label == "reset-coupon" {
+            switch lang {
+            case .en: label = "Free Reset Coupon"
+            case .ko: label = "무료 리셋 쿠폰"
+            case .ja: label = "無料リセットクーポン"
+            case .zh: label = "免费重置券"
+            }
+        } else if credit.label.contains("보너스") || credit.label.lowercased().contains("extra") {
             switch lang {
             case .en: label = "Extra / Bonus Credits"
             case .ko: label = "추가/보너스 크레딧"
