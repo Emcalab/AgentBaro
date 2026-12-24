@@ -39,7 +39,10 @@ struct AboutView: View {
 
             // Metadata card
             VStack(spacing: 6) {
-                infoRow(label: L10n.aboutVersionLabel(lang), value: "v\(AppMetadata.bundleVersionDisplay) (\(AppMetadata.build))")
+                infoRow(
+                    label: L10n.aboutVersionLabel(lang),
+                    value: "v\(AppMetadata.bundleVersionDisplay) (\(AppMetadata.bundleBuildDisplay))"
+                )
                 Divider()
                 infoRow(label: L10n.aboutLicenseLabel(lang), value: AppMetadata.licenseName)
                 Divider()

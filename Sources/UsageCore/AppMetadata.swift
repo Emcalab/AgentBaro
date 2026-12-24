@@ -2,8 +2,8 @@ import Foundation
 
 public enum AppMetadata {
     public static let appName = "AgentBaro"
-    public static let version = "1.0.1"
-    public static let build = "2"
+    public static let version = "1.0.2"
+    public static let build = "3"
     public static let author = "Emcalab"
     public static let copyright = "Copyright © 2026 Emcalab"
     public static let licenseName = "MIT License"
@@ -15,6 +15,14 @@ public enum AppMetadata {
             return infoVersion
         }
         return version
+    }
+
+    public static var bundleBuildDisplay: String {
+        if let infoBuild = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String,
+           !infoBuild.isEmpty {
+            return infoBuild
+        }
+        return build
     }
 
     public static let mitLicenseText = """

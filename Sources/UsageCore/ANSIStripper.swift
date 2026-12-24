@@ -1,32 +1,34 @@
 import Foundation
 
 public enum ANSIStripper {
-    /// Removes ANSI CSI/OSC escape sequences and normalizes carriage returns from terminal output.
+    // Compiled once at startup — safe for concurrent reads on NSRegularExpression.
+    private static let stringSeqRegex = try! NSRegularExpression(
+        pattern: "\\x1B[\\]PX^_][^\\x07\\x1B]*(?:\\x07|\\x1B\\\\|$)",
+        options: []
+    )
+    private static let csiRegex = try! NSRegularExpression(
+        pattern: "(?:\\x1B\\[|\u{009B})[0-?]*[ -/]*[@-~]",
+        options: []
+    )
+    private static let charsetSeqRegex = try! NSRegularExpression(
+        pattern: "\\x1B[()*+\\-./#% ][ -~]",
+        options: []
+    )
+    private static let esc2ByteRegex = try! NSRegularExpression(
+        pattern: "\\x1B[@-Z\\\\-_78=>]",
+        options: []
+    )
+
+    /// Removes ANSI CSI/OSC/DCS/APC/charset escape sequences and normalizes carriage returns.
     public static func strip(_ input: String) -> String {
         var result = input
-
-        // Remove OSC sequences: ESC ] ... (BEL or ESC \)
-        if let oscRegex = try? NSRegularExpression(pattern: "\\x1B\\][^\\x07\\x1B]*(?:\\x07|\\x1B\\\\)", options: []) {
+        for regex in [stringSeqRegex, csiRegex, charsetSeqRegex, esc2ByteRegex] {
             let range = NSRange(result.startIndex..., in: result)
-            result = oscRegex.stringByReplacingMatches(in: result, range: range, withTemplate: "")
+            result = regex.stringByReplacingMatches(in: result, range: range, withTemplate: "")
         }
 
-        // Remove CSI sequences: ESC [ ... final byte
-        if let csiRegex = try? NSRegularExpression(pattern: "\\x1B\\[[0-?]*[ -/]*[@-~]", options: []) {
-            let range = NSRange(result.startIndex..., in: result)
-            result = csiRegex.stringByReplacingMatches(in: result, range: range, withTemplate: "")
-        }
-
-        // Remove remaining 2-byte ESC sequences
-        if let escRegex = try? NSRegularExpression(pattern: "\\x1B[@-Z\\\\-_]", options: []) {
-            let range = NSRange(result.startIndex..., in: result)
-            result = escRegex.stringByReplacingMatches(in: result, range: range, withTemplate: "")
-        }
-
-        // Normalize CRLF / CR
         result = result.replacingOccurrences(of: "\r\n", with: "\n")
         result = result.replacingOccurrences(of: "\r", with: "\n")
-
         return result
     }
 }

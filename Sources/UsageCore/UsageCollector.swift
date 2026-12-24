@@ -1,8 +1,13 @@
 import Foundation
 
-public final class UsageCollector: Sendable {
+public actor UsageCollector {
+    /// Maximum age for stale cached fallback before surfacing the underlying error.
+    public static let defaultMaxStaleAge: TimeInterval = 6 * 3600
+
     private let providers: [any AgentProvider]
     private let cacheStore: CacheStore
+    private let maxStaleAge: TimeInterval
+    private var inFlightTask: Task<UsageStoreSnapshot, Never>?
 
     public init(
         providers: [any AgentProvider] = [
@@ -10,19 +15,48 @@ public final class UsageCollector: Sendable {
             CodexProvider(),
             AntigravityProvider()
         ],
-        cacheStore: CacheStore = CacheStore()
+        cacheStore: CacheStore = CacheStore(),
+        maxStaleAge: TimeInterval = UsageCollector.defaultMaxStaleAge
     ) {
-        self.providers = providers
+        // Deduplicate providers by AgentKind to guarantee unique snapshot keys.
+        var seen = Set<AgentKind>()
+        self.providers = providers.filter { seen.insert($0.kind).inserted }
         self.cacheStore = cacheStore
+        self.maxStaleAge = maxStaleAge
     }
 
-    public func loadCached() -> UsageStoreSnapshot? {
+    public nonisolated func loadCached() -> UsageStoreSnapshot? {
         cacheStore.load()
     }
 
-    public func refreshAll() async -> UsageStoreSnapshot {
+    /// Refreshes all providers concurrently while coalescing overlapping refresh requests.
+    public func refreshAll(clearBinaryCache: Bool = false) async -> UsageStoreSnapshot {
+        if let existing = inFlightTask {
+            return await existing.value
+        }
+
+        if clearBinaryCache {
+            CommandRunner.shared.clearBinaryCache()
+        }
+
+        let task = Task<UsageStoreSnapshot, Never> {
+            await self.performRefresh()
+        }
+        inFlightTask = task
+        let result = await task.value
+        inFlightTask = nil
+        return result
+    }
+
+    private func performRefresh() async -> UsageStoreSnapshot {
+        let now = Date()
+        let previousStore = cacheStore.load()
+        // Safe deduplication: never trap on corrupted caches with duplicate agent entries.
         let previousByAgent: [AgentKind: AgentUsageSnapshot] = Dictionary(
-            uniqueKeysWithValues: (cacheStore.load()?.snapshots ?? []).map { ($0.agent, $0) }
+            (previousStore?.snapshots ?? []).map { ($0.agent, $0) },
+            uniquingKeysWith: { first, second in
+                first.updatedAt >= second.updatedAt ? first : second
+            }
         )
 
         var fetchedByAgent: [AgentKind: AgentUsageSnapshot] = [:]
@@ -43,20 +77,44 @@ public final class UsageCollector: Sendable {
             let fresh = fetchedByAgent[provider.kind] ?? AgentUsageSnapshot(
                 agent: provider.kind,
                 state: .error,
-                detailMessage: "수집 결과를 받지 못했습니다."
+                diagnostic: .collectionFailed
             )
 
-            // Preserve last known usage if a transient error occurs (e.g. offline / CLI timeout)
-            if fresh.state == .error,
+            // 1. If an offline fallback returned stale local data (e.g. older ~/.codex JSONL)
+            //    while CacheStore holds a fresher live snapshot within TTL, preserve the fresher snapshot.
+            if fresh.state == .ready, fresh.isStale,
                let previous = previousByAgent[provider.kind],
-               previous.state == .ready {
+               previous.state == .ready,
+               previous.updatedAt > fresh.updatedAt,
+               now.timeIntervalSince(previous.updatedAt) < maxStaleAge {
                 return AgentUsageSnapshot(
                     agent: previous.agent,
                     state: .ready,
                     planName: previous.planName,
                     windows: previous.windows,
                     credit: previous.credit,
-                    detailMessage: fresh.detailMessage ?? "갱신 실패 (마지막 성공 데이터 표시 중)",
+                    diagnostic: .staleFallback,
+                    detailMessage: nil,
+                    sourceDescription: previous.sourceDescription,
+                    updatedAt: previous.updatedAt,
+                    isStale: true
+                )
+            }
+
+            // 2. Preserve recent cached usage on TRANSIENT errors only (respecting TTL and non-transient config errors).
+            let isTransient = fresh.diagnostic?.isTransient ?? true
+            if fresh.state == .error, isTransient,
+               let previous = previousByAgent[provider.kind],
+               previous.state == .ready,
+               now.timeIntervalSince(previous.updatedAt) < maxStaleAge {
+                return AgentUsageSnapshot(
+                    agent: previous.agent,
+                    state: .ready,
+                    planName: previous.planName,
+                    windows: previous.windows,
+                    credit: previous.credit,
+                    diagnostic: fresh.diagnostic ?? .staleFallback,
+                    detailMessage: fresh.detailMessage,
                     sourceDescription: previous.sourceDescription,
                     updatedAt: previous.updatedAt,
                     isStale: true
@@ -66,7 +124,20 @@ public final class UsageCollector: Sendable {
             return fresh
         }
 
-        let storeSnapshot = UsageStoreSnapshot(snapshots: orderedSnapshots, lastUpdatedAt: Date())
+        // Only advance `lastUpdatedAt` if at least one provider returned fresh non-stale data;
+        // otherwise retain the previous successful timestamp so the header doesn't misrepresent total failure.
+        let freshReadyTimestamps = orderedSnapshots
+            .filter { $0.state == .ready && !$0.isStale }
+            .map(\.updatedAt)
+        let effectiveLastUpdated = freshReadyTimestamps.max()
+            ?? previousStore?.lastUpdatedAt
+            ?? now
+
+        let storeSnapshot = UsageStoreSnapshot(
+            snapshots: orderedSnapshots,
+            lastUpdatedAt: effectiveLastUpdated,
+            lastAttemptAt: now
+        )
         try? cacheStore.save(storeSnapshot)
         return storeSnapshot
     }

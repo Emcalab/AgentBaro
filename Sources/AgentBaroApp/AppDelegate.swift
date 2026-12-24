@@ -26,13 +26,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         viewModel.start()
     }
 
+    func applicationWillTerminate(_ notification: Notification) {
+        viewModel.shutdown()
+        CommandRunner.shared.terminateAllActiveProcesses()
+    }
+
+    func applicationSupportsSecureRestorableState(_ app: NSApplication) -> Bool {
+        true
+    }
+
     private func setupStatusItem() {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         guard let button = statusItem.button else { return }
 
         button.target = self
         button.action = #selector(handleStatusItemClick(_:))
-        button.sendAction(on: [.leftMouseUp, .rightMouseUp])
+        // Trigger on mouseDown so `.transient` popover toggles cleanly without closing-and-reopening.
+        button.sendAction(on: [.leftMouseDown, .rightMouseDown])
+        button.font = .monospacedDigitSystemFont(ofSize: NSFont.systemFontSize(for: .regular), weight: .medium)
         button.toolTip = L10n.statusTooltip(viewModel.language)
     }
 
@@ -41,7 +52,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         popover.contentSize = loadSavedPopoverSize()
         popover.behavior = .transient
         popover.animates = true
-        popover.contentViewController = NSHostingController(
+
+        let hostingController = NSHostingController(
             rootView: PopoverView(
                 viewModel: viewModel,
                 onQuit: { NSApp.terminate(nil) },
@@ -49,17 +61,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     self?.popover.contentSize ?? Self.defaultPopoverSize
                 },
                 onResizePopover: { [weak self] proposedSize in
-                    self?.applyPopoverSize(proposedSize)
+                    self?.previewPopoverSize(proposedSize)
+                },
+                onEndResizePopover: { [weak self] finalSize in
+                    self?.commitPopoverSize(finalSize)
                 },
                 onResetPopoverSize: { [weak self] in
-                    self?.applyPopoverSize(Self.defaultPopoverSize)
+                    self?.commitPopoverSize(Self.defaultPopoverSize)
                 },
                 onOpenAbout: { [weak self] in
                     self?.popover.performClose(nil)
                     self?.showAboutWindow()
+                },
+                onToggleLaunchAtLogin: { [weak self] in
+                    self?.handleToggleLaunchAtLogin()
+                },
+                launchAtLoginStatus: {
+                    SMAppService.mainApp.status
                 }
             )
         )
+        // Prevent SwiftUI's preferred size from snapping back over manual drag sizes.
+        hostingController.sizingOptions = []
+        popover.contentViewController = hostingController
     }
 
     private func loadSavedPopoverSize() -> NSSize {
@@ -71,14 +95,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func clampedPopoverSize(_ size: NSSize) -> NSSize {
-        let screenHeight = NSScreen.main?.visibleFrame.height ?? 900
+        let screenHeight = statusItem?.button?.window?.screen?.visibleFrame.height
+            ?? NSScreen.main?.visibleFrame.height
+            ?? 900
         let maxHeight = max(420, min(960, screenHeight * 0.85))
         let width = min(max(size.width, 330), 680)
         let height = min(max(size.height, 320), maxHeight)
         return NSSize(width: round(width), height: round(height))
     }
 
-    private func applyPopoverSize(_ proposed: NSSize) {
+    private func previewPopoverSize(_ proposed: NSSize) {
+        let clamped = clampedPopoverSize(proposed)
+        let wasAnimating = popover.animates
+        popover.animates = false
+        popover.contentSize = clamped
+        popover.animates = wasAnimating
+    }
+
+    private func commitPopoverSize(_ proposed: NSSize) {
         let clamped = clampedPopoverSize(proposed)
         popover.contentSize = clamped
         UserDefaults.standard.set(clamped.width, forKey: Self.widthDefaultsKey)
@@ -86,13 +120,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func updateStatusItemAppearance() {
+        let lang = viewModel.language
+        if let existingAbout = aboutWindow {
+            existingAbout.title = L10n.aboutMenu(lang)
+        }
+
         guard let button = statusItem?.button else { return }
 
         let symbolName = viewModel.isRefreshing
             ? "arrow.triangle.2.circlepath"
             : "gauge.with.dots.needle.67percent"
 
-        if let image = NSImage(systemSymbolName: symbolName, accessibilityDescription: "Agent Usage") {
+        if let image = NSImage(
+            systemSymbolName: symbolName,
+            accessibilityDescription: L10n.accessibilityStatusLabel(lang)
+        ) {
             let config = NSImage.SymbolConfiguration(pointSize: 13, weight: .medium)
             let configured = image.withSymbolConfiguration(config) ?? image
             configured.isTemplate = true
@@ -101,7 +143,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         button.title = viewModel.menuBarBadgeText
-        button.toolTip = L10n.statusTooltip(viewModel.language)
+        button.toolTip = L10n.statusTooltip(lang)
     }
 
     @objc private func handleStatusItemClick(_ sender: NSStatusBarButton) {
@@ -110,12 +152,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
 
-        let isRightClick = event.type == .rightMouseUp
-            || (event.type == .leftMouseUp && event.modifierFlags.contains(.control))
+        let isRightClick = event.type == .rightMouseDown
+            || event.type == .rightMouseUp
+            || (event.modifierFlags.contains(.control))
 
         if isRightClick {
-            popover.performClose(nil)
-            showContextMenu()
+            if popover.isShown {
+                popover.performClose(nil)
+            }
+            showContextMenu(from: sender)
         } else {
             togglePopover(sender)
         }
@@ -125,14 +170,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if popover.isShown {
             popover.performClose(nil)
         } else {
+            // Re-clamp to the screen where the user actually clicked the status item.
+            popover.contentSize = clampedPopoverSize(popover.contentSize)
             popover.show(relativeTo: sender.bounds, of: sender, preferredEdge: .minY)
-            NSApp.activate(ignoringOtherApps: true)
+            NSApp.activate()
         }
     }
 
-    private func showContextMenu() {
+    private func showContextMenu(from button: NSStatusBarButton) {
         let lang = viewModel.language
         let menu = NSMenu()
+        menu.autoenablesItems = false
 
         let updateItem = NSMenuItem(
             title: viewModel.isRefreshing ? L10n.updating(lang) : L10n.updateNow(lang),
@@ -189,13 +237,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         languageRoot.submenu = languageMenu
         menu.addItem(languageRoot)
 
+        let loginStatus = SMAppService.mainApp.status
+        let launchTitle = (loginStatus == .requiresApproval)
+            ? L10n.launchAtLoginApproval(lang)
+            : L10n.launchAtLogin(lang)
         let launchAtLoginItem = NSMenuItem(
-            title: L10n.launchAtLogin(lang),
+            title: launchTitle,
             action: #selector(handleToggleLaunchAtLogin),
             keyEquivalent: ""
         )
         launchAtLoginItem.target = self
-        launchAtLoginItem.state = (SMAppService.mainApp.status == .enabled) ? .on : .off
+        switch loginStatus {
+        case .enabled: launchAtLoginItem.state = .on
+        case .requiresApproval: launchAtLoginItem.state = .mixed
+        default: launchAtLoginItem.state = .off
+        }
         menu.addItem(launchAtLoginItem)
 
         let openItem = NSMenuItem(
@@ -232,13 +288,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         quitItem.target = self
         menu.addItem(quitItem)
 
-        statusItem.menu = menu
-        statusItem.button?.performClick(nil)
-        statusItem.menu = nil
+        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: button.bounds.height + 4), in: button)
     }
 
     @objc private func handleUpdateNow() {
-        viewModel.refreshNow()
+        viewModel.refreshNow(manual: true)
     }
 
     @objc private func handleSelectInterval(_ sender: NSMenuItem) {
@@ -258,29 +312,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc private func handleToggleLaunchAtLogin() {
         let lang = viewModel.language
         do {
-            if SMAppService.mainApp.status == .enabled {
+            switch SMAppService.mainApp.status {
+            case .enabled:
                 try SMAppService.mainApp.unregister()
-            } else {
+            case .requiresApproval:
+                SMAppService.openSystemSettingsLoginItems()
+            default:
                 try SMAppService.mainApp.register()
             }
+            viewModel.objectWillChange.send()
         } catch {
+            NSApp.activate()
             let alert = NSAlert()
             alert.messageText = L10n.launchAtLoginErrorTitle(lang)
             alert.informativeText = L10n.launchAtLoginErrorBody(error.localizedDescription, lang)
             alert.alertStyle = .warning
             alert.runModal()
+            viewModel.objectWillChange.send()
         }
     }
 
     @objc private func handleOpenPopover() {
         if let button = statusItem.button, !popover.isShown {
+            popover.contentSize = clampedPopoverSize(popover.contentSize)
             popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
-            NSApp.activate(ignoringOtherApps: true)
+            NSApp.activate()
         }
     }
 
     @objc private func handleResetSize() {
-        applyPopoverSize(Self.defaultPopoverSize)
+        commitPopoverSize(Self.defaultPopoverSize)
     }
 
     @objc private func handleShowAbout() {
@@ -291,7 +352,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if let existing = aboutWindow {
             existing.title = L10n.aboutMenu(viewModel.language)
             existing.makeKeyAndOrderFront(nil)
-            NSApp.activate(ignoringOtherApps: true)
+            NSApp.activate()
             return
         }
 
@@ -309,10 +370,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         window.title = L10n.aboutMenu(viewModel.language)
         window.contentViewController = hostingController
         window.isReleasedWhenClosed = false
-        window.level = .floating
         window.center()
         window.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
+        NSApp.activate()
 
         aboutWindow = window
     }

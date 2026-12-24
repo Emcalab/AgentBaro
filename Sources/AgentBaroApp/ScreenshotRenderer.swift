@@ -7,7 +7,7 @@ enum ScreenshotRenderer {
     static func renderAll(to outputDir: URL) throws {
         try FileManager.default.createDirectory(at: outputDir, withIntermediateDirectories: true)
 
-        let readyVM = makeDemoViewModel(mode: .allConnected)
+        let readyVM = makeDemoViewModel(mode: .allConnected, language: .en)
         try renderSnapshot(
             viewModel: readyVM,
             colorScheme: .dark,
@@ -16,7 +16,7 @@ enum ScreenshotRenderer {
             to: outputDir.appendingPathComponent("dashboard-dark.png")
         )
 
-        let onboardingVM = makeDemoViewModel(mode: .mixedOnboarding)
+        let onboardingVM = makeDemoViewModel(mode: .mixedOnboarding, language: .en)
         try renderSnapshot(
             viewModel: onboardingVM,
             colorScheme: .light,
@@ -26,15 +26,54 @@ enum ScreenshotRenderer {
         )
     }
 
+    /// Renders a comprehensive visual QA matrix across all 4 languages, light/dark themes,
+    /// and edge states (Connected, Cached/Stale, Loading, NotInstalled, NotLoggedIn, Error/TrustRequired)
+    /// without touching the host user's live cache or UserDefaults.
+    static func renderQAMatrix(to outputDir: URL) throws {
+        try FileManager.default.createDirectory(at: outputDir, withIntermediateDirectories: true)
+
+        for lang in AppLanguage.allCases {
+            let connectedVM = makeDemoViewModel(mode: .allConnected, language: lang)
+            try renderSnapshot(
+                viewModel: connectedVM,
+                colorScheme: .dark,
+                appearanceName: .darkAqua,
+                menuBarBadge: "68%",
+                to: outputDir.appendingPathComponent("qa-connected-\(lang.rawValue)-dark.png")
+            )
+
+            let onboardingVM = makeDemoViewModel(mode: .mixedOnboarding, language: lang)
+            try renderSnapshot(
+                viewModel: onboardingVM,
+                colorScheme: .light,
+                appearanceName: .aqua,
+                menuBarBadge: "34%",
+                to: outputDir.appendingPathComponent("qa-onboarding-\(lang.rawValue)-light.png")
+            )
+
+            let edgeVM = makeDemoViewModel(mode: .qaEdgeStates, language: lang)
+            try renderSnapshot(
+                viewModel: edgeVM,
+                colorScheme: .light,
+                appearanceName: .aqua,
+                menuBarBadge: "~",
+                to: outputDir.appendingPathComponent("qa-edgestates-\(lang.rawValue)-light.png")
+            )
+        }
+    }
+
     private enum DemoMode {
         case allConnected
         case mixedOnboarding
+        case qaEdgeStates
     }
 
-    private static func makeDemoViewModel(mode: DemoMode) -> UsageViewModel {
-        let vm = UsageViewModel()
+    private static func makeDemoViewModel(mode: DemoMode, language: AppLanguage) -> UsageViewModel {
+        // Isolated ViewModel: never loads live user cache or mutates live UserDefaults.
+        let vm = UsageViewModel(loadCache: false, persistPreferences: false)
         let now = Date()
-        vm.language = .en
+        vm.language = language
+        vm.refreshInterval = .thirtyMinutes
         vm.lastUpdatedAt = now.addingTimeInterval(-120)
         vm.isRefreshing = false
 
@@ -48,18 +87,20 @@ enum ScreenshotRenderer {
                     windows: [
                         UsageWindow(
                             id: "demo-claude-5h",
-                            label: "현재 세션 (5h)",
+                            label: "Current Session (5h)",
                             usedPercent: 68,
-                            resetsAt: now.addingTimeInterval(6_000)
+                            resetsAt: now.addingTimeInterval(6_000),
+                            durationMinutes: 300
                         ),
                         UsageWindow(
                             id: "demo-claude-7d",
-                            label: "주간 한도",
+                            label: "Weekly Limit",
                             usedPercent: 24,
-                            resetsAt: now.addingTimeInterval(3 * 86_400 + 7_200)
+                            resetsAt: now.addingTimeInterval(3 * 86_400 + 7_200),
+                            durationMinutes: 10080
                         )
                     ],
-                    credit: CreditInfo(label: "추가/보너스 크레딧", balanceText: "$12.50 / $50.00"),
+                    credit: CreditInfo(label: "extra-credits", balanceText: "$12.50 / $50.00"),
                     sourceDescription: "claude CLI (/usage)",
                     updatedAt: now
                 ),
@@ -70,19 +111,21 @@ enum ScreenshotRenderer {
                     windows: [
                         UsageWindow(
                             id: "demo-codex-5h",
-                            label: "5시간 세션",
+                            label: "5h Session",
                             usedPercent: 34,
-                            resetsAt: now.addingTimeInterval(11_400)
+                            resetsAt: now.addingTimeInterval(11_400),
+                            durationMinutes: 300
                         ),
                         UsageWindow(
                             id: "demo-codex-7d",
-                            label: "7일 한도",
+                            label: "7-Day Limit",
                             usedPercent: 52,
-                            resetsAt: now.addingTimeInterval(4 * 86_400)
+                            resetsAt: now.addingTimeInterval(4 * 86_400),
+                            durationMinutes: 10080
                         )
                     ],
-                    credit: CreditInfo(label: "크레딧 잔액", balanceText: "$25.00"),
-                    sourceDescription: "로컬 세션 (~/.codex)",
+                    credit: CreditInfo(label: "reset-coupon", balanceText: "1x Full reset (~12/26)"),
+                    sourceDescription: "codex app-server",
                     updatedAt: now
                 ),
                 AgentUsageSnapshot(
@@ -91,19 +134,22 @@ enum ScreenshotRenderer {
                     planName: "AI Pro",
                     windows: [
                         UsageWindow(
-                            id: "demo-agy-5h",
-                            label: "5시간 세션",
+                            id: "agy-gemini-5h",
+                            label: "Gemini · 5h",
                             usedPercent: 18,
-                            resetsAt: now.addingTimeInterval(14_400)
+                            resetsAt: now.addingTimeInterval(14_400),
+                            durationMinutes: 300,
+                            windowGroup: "Gemini",
+                            windowType: "5h"
                         ),
                         UsageWindow(
-                            id: "demo-agy-7d",
-                            label: "주간 한도",
-                            usedPercent: 41,
-                            resetsAt: now.addingTimeInterval(5 * 86_400)
+                            id: "agy-3p-5h",
+                            label: "Claude/GPT · 5h",
+                            usedPercent: 0,
+                            isUnusedFull: true
                         )
                     ],
-                    credit: CreditInfo(label: "AI 크레딧", balanceText: "1,250 credits"),
+                    credit: CreditInfo(label: "ai-credits", balanceText: "1,250 credits"),
                     sourceDescription: "agy usage --json",
                     updatedAt: now
                 )
@@ -118,30 +164,71 @@ enum ScreenshotRenderer {
                     windows: [
                         UsageWindow(
                             id: "demo-codex-5h",
-                            label: "5시간 세션",
+                            label: "5h Session",
                             usedPercent: 34,
-                            resetsAt: now.addingTimeInterval(9_600)
+                            resetsAt: now.addingTimeInterval(9_600),
+                            durationMinutes: 300
                         ),
                         UsageWindow(
                             id: "demo-codex-7d",
-                            label: "7일 한도",
+                            label: "7-Day Limit",
                             usedPercent: 19,
-                            resetsAt: now.addingTimeInterval(5 * 86_400)
+                            resetsAt: now.addingTimeInterval(5 * 86_400),
+                            durationMinutes: 10080
                         )
                     ],
-                    sourceDescription: "로컬 세션 (~/.codex)",
+                    sourceDescription: "codex app-server",
                     updatedAt: now
                 ),
                 AgentUsageSnapshot(
                     agent: .claude,
                     state: .notLoggedIn,
-                    detailMessage: "터미널에서 `claude login`으로 로그인해 주세요.",
                     updatedAt: now
                 ),
                 AgentUsageSnapshot(
                     agent: .antigravity,
                     state: .notInstalled,
-                    detailMessage: "Antigravity CLI(`agy`)가 설치되어 있지 않습니다. 설치 후 `agy`를 실행해 Google 계정으로 로그인해 주세요.",
+                    updatedAt: now
+                )
+            ]
+
+        case .qaEdgeStates:
+            vm.snapshots = [
+                AgentUsageSnapshot(
+                    agent: .claude,
+                    state: .error,
+                    diagnostic: .trustRequired(workspacePath: "~/Library/Application Support/AgentBaro/ClaudeWorkspace"),
+                    updatedAt: now
+                ),
+                AgentUsageSnapshot(
+                    agent: .codex,
+                    state: .ready,
+                    planName: "Plus",
+                    windows: [
+                        UsageWindow(
+                            id: "codex-primary",
+                            label: "3h Session",
+                            usedPercent: 0,
+                            resetsAt: now.addingTimeInterval(-60),
+                            durationMinutes: 180
+                        ),
+                        UsageWindow(
+                            id: "codex-secondary",
+                            label: "7-Day Limit",
+                            usedPercent: 92,
+                            resetsAt: now.addingTimeInterval(2 * 86_400),
+                            durationMinutes: 10080
+                        )
+                    ],
+                    diagnostic: .offlineLocalSession,
+                    sourceDescription: "local-codex-sessions",
+                    updatedAt: now.addingTimeInterval(-1800),
+                    isStale: true
+                ),
+                AgentUsageSnapshot(
+                    agent: .antigravity,
+                    state: .loading,
+                    diagnostic: .waitingFirstFetch,
                     updatedAt: now
                 )
             ]
@@ -167,7 +254,6 @@ enum ScreenshotRenderer {
         )
         .environment(\.colorScheme, colorScheme)
 
-        // Render via NSHostingView into a 2x Retina bitmap so native AppKit colors & materials resolve accurately
         let hostingView = NSHostingView(rootView: showcaseView)
         hostingView.appearance = appearance
         let fittingSize = hostingView.fittingSize
@@ -211,7 +297,7 @@ enum ScreenshotRenderer {
         }
 
         try pngData.write(to: url, options: .atomic)
-        print("Rendered screenshot: \(url.path) (\(pixelWidth)x\(pixelHeight)px)")
+        print("Rendered screenshot: \(url.lastPathComponent) (\(pixelWidth)x\(pixelHeight)px)")
     }
 }
 
@@ -231,7 +317,6 @@ private struct ScreenshotShowcaseView: View {
             )
 
             VStack(spacing: 12) {
-                // Simulated macOS menu bar strip (zero personal info)
                 HStack(spacing: 12) {
                     Spacer()
                     HStack(spacing: 4) {
@@ -260,7 +345,6 @@ private struct ScreenshotShowcaseView: View {
                     (isDark ? Color.black.opacity(0.45) : Color.white.opacity(0.65))
                 )
 
-                // Actual AgentBar PopoverView
                 PopoverView(viewModel: viewModel, onQuit: {}, scrollable: false)
                     .background(Color(nsColor: .windowBackgroundColor))
                     .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))

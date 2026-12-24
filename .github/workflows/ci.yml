@@ -1,0 +1,21 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  build-and-qa:
+    runs-on: macos-15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Run Automated QA Gates (Unit, E2E Fake-CLI, Build, Signature, PII)
+        env:
+          SKIP_VISUAL_QA: "1"
+        run: |
+          chmod +x scripts/*.sh
+          ./scripts/run-qa.sh .qa-artifacts

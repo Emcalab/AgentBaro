@@ -1,24 +1,35 @@
+import Darwin
 import Foundation
 
 public struct ClaudeProvider: AgentProvider {
+    private static let ioQueue = DispatchQueue(
+        label: "dev.agentbaro.provider.claude",
+        qos: .utility,
+        attributes: .concurrent
+    )
+
     public let kind: AgentKind = .claude
     private let runner: CommandRunner
     private let workingDirectory: URL
+    private let enableDebugCapture: Bool
 
-    public init(runner: CommandRunner = .shared, workingDirectory: URL? = nil) {
+    public init(
+        runner: CommandRunner = .shared,
+        workingDirectory: URL? = nil,
+        enableDebugCapture: Bool? = nil
+    ) {
         self.runner = runner
         self.workingDirectory = workingDirectory ?? ClaudeProvider.defaultWorkingDirectory
+        self.enableDebugCapture = enableDebugCapture
+            ?? (ProcessInfo.processInfo.environment["AGENTBARO_DEBUG_CAPTURE"] == "1")
     }
 
-    /// Dedicated, empty folder the CLI is started in.
-    ///
-    /// A GUI app's working directory is `/`. Claude Code shows its folder-trust dialog there, and the
-    /// dialog's default answer is "No, exit", so the `\r` that submits `/usage` used to quit the CLI.
+    /// Dedicated, empty folder the CLI is started in so Claude Code never launches in `/`.
     public static var defaultWorkingDirectory: URL {
         agentBaroSupportDirectory.appendingPathComponent("ClaudeWorkspace", isDirectory: true)
     }
 
-    /// Last PTY capture (rendered screen + raw bytes), overwritten on every refresh. Useful when parsing fails.
+    /// Optional redacted PTY capture, written ONLY when `AGENTBARO_DEBUG_CAPTURE=1` is explicitly enabled.
     public static var debugCaptureURL: URL {
         agentBaroSupportDirectory
             .appendingPathComponent("debug", isDirectory: true)
@@ -32,18 +43,16 @@ public struct ClaudeProvider: AgentProvider {
     }
 
     public func fetchUsage() async -> AgentUsageSnapshot {
-        await Task.detached(priority: .utility) {
-            self.collectSync()
-        }.value
+        await withCheckedContinuation { continuation in
+            Self.ioQueue.async {
+                continuation.resume(returning: self.collectSync())
+            }
+        }
     }
 
     private func collectSync() -> AgentUsageSnapshot {
         guard let binaryPath = runner.findBinary(named: kind.cliBinaryName) else {
-            return AgentUsageSnapshot(
-                agent: .claude,
-                state: .notInstalled,
-                detailMessage: "Claude Code CLI가 설치되어 있지 않습니다. 설치 후 `claude login`으로 로그인해 주세요."
-            )
+            return AgentUsageSnapshot(agent: .claude, state: .notInstalled)
         }
 
         // Fast non-interactive check (`claude auth status` prints JSON)
@@ -55,108 +64,106 @@ public struct ClaudeProvider: AgentProvider {
         let auth = ClaudeParser.parseAuthStatus(authCheck.stdout)
         let authText = authCheck.combinedOutput.lowercased()
         if auth?.loggedIn == false
-            || authText.contains("\"loggedin\": false")
-            || authText.contains("\"loggedin\":false")
-            || authText.contains("not logged in") {
-            return notLoggedInSnapshot()
+            || (auth?.loggedIn != true && (
+                authText.contains("\"loggedin\": false")
+                || authText.contains("\"loggedin\":false")
+                || authText.contains("not logged in")
+            )) {
+            return AgentUsageSnapshot(agent: .claude, state: .notLoggedIn)
         }
         if let provider = auth?.apiProvider, !provider.isEmpty, provider.lowercased() != "firstparty" {
             return AgentUsageSnapshot(
                 agent: .claude,
                 state: .error,
-                detailMessage: "\(provider) 경유 로그인에서는 Claude 구독 사용량 한도를 조회할 수 없습니다."
+                diagnostic: .unsupportedProvider(provider: provider)
             )
         }
 
-        try? FileManager.default.createDirectory(at: workingDirectory, withIntermediateDirectories: true)
+        let fm = FileManager.default
+        try? fm.createDirectory(
+            at: workingDirectory,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
 
-        // Interaction state for the PTY session
-        var trustFirstSeenAt: TimeInterval?
-        var lastTrustKeyAt: TimeInterval = -10
-        var trustDownPresses = 0
-        var trustGaveUp = false
+        // Interaction state for the PTY session (operates strictly on active visible viewport).
+        var sawTrustPrompt = false
         var promptReadySince: TimeInterval?
         var usageSentAt: TimeInterval?
         var lastParseSignature = ""
         var parseStableSince: TimeInterval = 0
+        var bestParsed: ClaudeParser.ParsedClaudeUsage?
 
-        // Run interactive `/usage` via PTY. No prompt of ours reaches the model; note that Claude Code's
-        // `/usage` page itself reads limits from a 1-token "quota" request (observed in 2.1.x).
+        let childEnv: [String: String] = [
+            "DISABLE_AUTOUPDATER": "1",
+            "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1"
+        ]
+
         let result = runner.runInteractivePTY(
             executablePath: binaryPath,
             arguments: [],
             workingDirectory: workingDirectory,
+            extraEnvironment: childEnv,
+            stripEnvironmentKeys: ["CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT"],
             timeoutSeconds: 30
-        ) { screen, elapsed in
-            if ClaudeParser.looksLoggedOut(screen) {
+        ) { visibleScreen, elapsed in
+            // If `claude auth status` already confirmed login, don't let loose screen warnings abort early.
+            if auth?.loggedIn != true && ClaudeParser.looksLoggedOut(visibleScreen) {
                 return .finish
             }
 
             guard usageSentAt != nil else {
-                if ClaudeParser.isTrustPrompt(screen) {
-                    // Our own empty folder: accept the trust dialog once (Claude Code then remembers it).
-                    promptReadySince = nil
-                    let firstSeen = trustFirstSeenAt ?? elapsed
-                    trustFirstSeenAt = firstSeen
-                    // Keys sent while the dialog is still mounting get lost or reset the selection.
-                    guard elapsed - firstSeen >= 0.6, elapsed - lastTrustKeyAt >= 0.4 else {
-                        return .wait
-                    }
-                    lastTrustKeyAt = elapsed
-                    if ClaudeParser.trustSelectionIsYes(screen) {
-                        trustFirstSeenAt = elapsed + 5  // give the dialog time to close before retrying
-                        return .send("\r")
-                    }
-                    guard trustDownPresses < 3 else {
-                        trustGaveUp = true
-                        return .finish
-                    }
-                    trustDownPresses += 1
-                    return .send("\u{1B}[B")  // arrow down → "Yes, I trust this folder"
+                // Security policy: NEVER auto-approve folder trust dialogs. Surface a clear localized prompt.
+                if ClaudeParser.isTrustPrompt(visibleScreen) {
+                    sawTrustPrompt = true
+                    return .finish
                 }
 
-                // Type the command only once the input box is up (startup time varies with plugins/MCP).
-                let forceSend = elapsed > 12
-                if ClaudeParser.isPromptReady(screen) || forceSend {
+                // Only submit `/usage\r` when a genuine framed REPL prompt is confirmed on screen.
+                if ClaudeParser.isPromptReady(visibleScreen) {
                     let since = promptReadySince ?? elapsed
                     promptReadySince = since
-                    if elapsed - since >= 0.4 || forceSend {
+                    if elapsed - since >= 0.4 {
                         usageSentAt = elapsed
                         return .send("/usage\r")
                     }
+                } else {
+                    promptReadySince = nil
                 }
                 return .wait
             }
 
-            if let parsed = ClaudeParser.parseUsageOutput(screen) {
-                // Rows can arrive in more than one frame (per-model/credit rows after the main limits),
-                // so stop once the parsed result has stopped changing.
-                let signature = parsed.windows.map { "\($0.id)=\($0.usedPercent)" }.joined(separator: ",")
+            if let parsed = ClaudeParser.parseUsageOutput(visibleScreen) {
+                bestParsed = parsed
+                // Include resetDescription so finishing waits for reset lines to land too.
+                let signature = parsed.windows
+                    .map { "\($0.id)=\($0.usedPercent)|\($0.resetDescription ?? "")" }
+                    .joined(separator: ",")
                     + "|" + (parsed.credit?.balanceText ?? "")
                 if signature != lastParseSignature {
                     lastParseSignature = signature
                     parseStableSince = elapsed
                 }
                 let stableFor = elapsed - parseStableSince
-                // While the panel says "Refreshing usage…", later rows (per-model, credits) are still coming.
-                let stillLoading = ClaudeParser.isUsageLoading(screen)
-                if parsed.windows.count >= 2 && stableFor >= 1.0 && !stillLoading { return .finish }
+                let stillLoading = ClaudeParser.isUsageLoading(visibleScreen)
+                if parsed.windows.count >= 2 && stableFor >= 1.0 && !stillLoading {
+                    return .finish
+                }
                 return stableFor >= (stillLoading ? 8.0 : 2.5) ? .finish : .wait
             }
-            if ClaudeParser.showsNoUsageLimits(screen) || ClaudeParser.usageLoadError(screen) != nil {
+            if ClaudeParser.showsNoUsageLimits(visibleScreen) || ClaudeParser.usageLoadError(visibleScreen) != nil {
                 return .finish
             }
             return .wait
         }
 
         let screen = result.stdout
-        saveDebugCapture(result)
-
-        if ClaudeParser.looksLoggedOut(screen) {
-            return notLoggedInSnapshot()
+        if enableDebugCapture {
+            saveRedactedDebugCapture(result)
         }
 
-        if let parsed = ClaudeParser.parseUsageOutput(screen) {
+        // Prefer structured parsed usage FIRST before falling back to heuristic logged-out text.
+        if let parsed = ClaudeParser.parseUsageOutput(screen) ?? bestParsed {
             return AgentUsageSnapshot(
                 agent: .claude,
                 state: .ready,
@@ -168,42 +175,41 @@ public struct ClaudeProvider: AgentProvider {
             )
         }
 
-        let message: String
-        if trustGaveUp || ClaudeParser.isTrustPrompt(screen) || ClaudeParser.isUntrustedExit(screen) {
-            message = "Claude Code 폴더 신뢰 확인을 통과하지 못했습니다. 터미널에서 `cd \"\(workingDirectory.path)\" && claude` 실행 후 'Yes, I trust this folder'를 선택해 주세요."
-        } else if ClaudeParser.showsNoUsageLimits(screen) {
-            message = "현재 로그인 방식에서는 Claude Code가 사용량 한도를 보여주지 않습니다 (API 키/종량제 조직 계정 등). claude.ai/settings/usage에서 확인해 주세요."
-        } else if let loadError = ClaudeParser.usageLoadError(screen) {
-            message = loadError.contains("rate limited")
-                ? "Claude 사용량 조회가 일시적으로 제한되었습니다. 잠시 후 다시 시도해 주세요."
-                : "Claude Code가 사용량 데이터를 불러오지 못했습니다. 네트워크 상태를 확인해 주세요."
-        } else if usageSentAt == nil {
-            message = result.timedOut
-                ? "claude CLI가 입력 대기 상태가 되지 않았습니다 (시간 초과). 터미널에서 `claude` 실행 시 뜨는 안내 화면이 있는지 확인해 주세요."
-                : "claude CLI가 시작 직후 종료되었습니다 (exit \(result.exitCode))."
-        } else if result.timedOut {
-            message = "claude CLI 응답 시간 초과. 터미널에서 `claude` 실행 후 `/usage`가 열리는지 확인해 주세요."
-        } else {
-            message = "claude `/usage` 출력을 파싱하지 못했습니다. 화면 캡처: \(ClaudeProvider.debugCaptureURL.path)"
+        if auth?.loggedIn != true && ClaudeParser.looksLoggedOut(screen) {
+            return AgentUsageSnapshot(agent: .claude, state: .notLoggedIn)
         }
 
-        return AgentUsageSnapshot(agent: .claude, state: .error, detailMessage: message)
+        let diagnostic: UsageDiagnostic
+        if sawTrustPrompt || ClaudeParser.isTrustPrompt(screen) || ClaudeParser.isUntrustedExit(screen) {
+            diagnostic = .trustRequired(workspacePath: ParserHelpers.abbreviateHomePath(workingDirectory.path))
+        } else if ClaudeParser.showsNoUsageLimits(screen) {
+            diagnostic = .noUsageLimits
+        } else if let loadError = ClaudeParser.usageLoadError(screen) {
+            diagnostic = loadError.contains("rate limited") ? .rateLimited : .loadFailed
+        } else if usageSentAt == nil {
+            diagnostic = result.timedOut
+                ? .promptNotReady
+                : .exitedEarly(code: result.exitCode, bySignal: result.terminatedBySignal)
+        } else if result.timedOut {
+            diagnostic = .timeout
+        } else {
+            diagnostic = .parseFailed
+        }
+
+        return AgentUsageSnapshot(agent: .claude, state: .error, diagnostic: diagnostic)
     }
 
-    private func notLoggedInSnapshot() -> AgentUsageSnapshot {
-        AgentUsageSnapshot(
-            agent: .claude,
-            state: .notLoggedIn,
-            detailMessage: "터미널에서 `claude login`으로 로그인해 주세요."
-        )
-    }
-
-    private func saveDebugCapture(_ result: CommandResult) {
+    private func saveRedactedDebugCapture(_ result: CommandResult) {
         let url = ClaudeProvider.debugCaptureURL
+        let dir = url.deletingLastPathComponent()
+        let fm = FileManager.default
+        try? fm.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
+
         let readableRaw = result.rawOutput
             .replacingOccurrences(of: "\u{1B}", with: "\\e")
             .replacingOccurrences(of: "\r", with: "\\r")
-        let text = """
+        let rawText = """
         captured: \(ISO8601DateFormatter().string(from: Date()))
         exitCode: \(result.exitCode)  timedOut: \(result.timedOut)
 
@@ -214,11 +220,31 @@ public struct ClaudeProvider: AgentProvider {
         \(readableRaw)
 
         """
-        try? FileManager.default.createDirectory(
-            at: url.deletingLastPathComponent(),
-            withIntermediateDirectories: true
-        )
-        try? text.write(to: url, atomically: true, encoding: .utf8)
-        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        let redacted = ParserHelpers.redactSensitiveText(rawText)
+        let data = Data(redacted.utf8)
+
+        // Create directly with 0o600 permissions (zero 0o644 window) and atomically rename.
+        let tempURL = dir.appendingPathComponent(".claude-last.tmp.\(UUID().uuidString)")
+        let fd = Darwin.open(tempURL.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { return }
+        var ok = true
+        data.withUnsafeBytes { rawBuffer in
+            guard let base = rawBuffer.baseAddress else { return }
+            var offset = 0
+            while offset < rawBuffer.count {
+                let n = Darwin.write(fd, base.advanced(by: offset), rawBuffer.count - offset)
+                if n < 0 {
+                    if errno == EINTR { continue }
+                    ok = false
+                    break
+                }
+                offset += n
+            }
+        }
+        _ = Darwin.close(fd)
+        if ok && Darwin.rename(tempURL.path, url.path) == 0 {
+            return
+        }
+        try? fm.removeItem(at: tempURL)
     }
 }

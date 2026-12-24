@@ -32,19 +32,37 @@ public enum L10n {
 
     public static func statusTooltip(_ lang: AppLanguage) -> String {
         switch lang {
-        case .en: return "AgentBaro — Left-click: Dashboard / Right-click: Update Now"
-        case .ko: return "AgentBaro — 좌클릭: 사용량 보기 / 우클릭: 즉시 Update"
-        case .ja: return "AgentBaro — 左クリック: ダッシュボード / 右クリック: 今すぐ更新"
-        case .zh: return "AgentBaro — 左键: 查看用量 / 右键: 立即更新"
+        case .en: return "AgentBaro — Left-click: Dashboard / Right-click: Menu"
+        case .ko: return "AgentBaro — 좌클릭: 대시보드 / 우클릭: 메뉴"
+        case .ja: return "AgentBaro — 左クリック: ダッシュボード / 右クリック: メニュー"
+        case .zh: return "AgentBaro — 左键: 查看面板 / 右键: 菜单"
+        }
+    }
+
+    public static func accessibilityStatusLabel(_ lang: AppLanguage) -> String {
+        switch lang {
+        case .en: return "AgentBaro AI Usage"
+        case .ko: return "AgentBaro AI 사용량"
+        case .ja: return "AgentBaro AI 使用量"
+        case .zh: return "AgentBaro AI 用量"
         }
     }
 
     public static func updateNow(_ lang: AppLanguage) -> String {
         switch lang {
         case .en: return "Update Now"
-        case .ko: return "Update Now"
+        case .ko: return "지금 업데이트"
         case .ja: return "今すぐ更新"
         case .zh: return "立即更新"
+        }
+    }
+
+    public static func updateShort(_ lang: AppLanguage) -> String {
+        switch lang {
+        case .en: return "Update"
+        case .ko: return "업데이트"
+        case .ja: return "更新"
+        case .zh: return "更新"
         }
     }
 
@@ -144,12 +162,30 @@ public enum L10n {
         }
     }
 
+    public static func settingsMenu(_ lang: AppLanguage) -> String {
+        switch lang {
+        case .en: return "Settings"
+        case .ko: return "설정"
+        case .ja: return "設定"
+        case .zh: return "设置"
+        }
+    }
+
     public static func launchAtLogin(_ lang: AppLanguage) -> String {
         switch lang {
         case .en: return "Launch at Login"
         case .ko: return "로그인 시 자동 실행"
         case .ja: return "ログイン時に自動起動"
         case .zh: return "登录时自动启动"
+        }
+    }
+
+    public static func launchAtLoginApproval(_ lang: AppLanguage) -> String {
+        switch lang {
+        case .en: return "Launch at Login (Approve in Settings...)"
+        case .ko: return "로그인 시 자동 실행 (시스템 설정에서 허용...)"
+        case .ja: return "ログイン時に自動起動 (設定で許可...)"
+        case .zh: return "登录时自动启动 (在系统设置中允许...)"
         }
     }
 
@@ -218,10 +254,10 @@ public enum L10n {
 
     public static func updateButtonHelp(_ lang: AppLanguage) -> String {
         switch lang {
-        case .en: return "Fetch latest usage from all agents now"
-        case .ko: return "지금 바로 모든 에이전트 사용량 수집"
-        case .ja: return "すべてのエージェントの使用量を今すぐ取得"
-        case .zh: return "立即获取所有代理的最新用量"
+        case .en: return "Fetch latest usage from all agents now (⌘R)"
+        case .ko: return "지금 바로 모든 에이전트 사용량 수집 (⌘R)"
+        case .ja: return "すべてのエージェントの使用量を今すぐ取得 (⌘R)"
+        case .zh: return "立即获取所有代理的最新用量 (⌘R)"
         }
     }
 
@@ -235,6 +271,15 @@ public enum L10n {
     }
 
     // MARK: - Card Status, Usage & Guides
+
+    public static func badgeLoading(_ lang: AppLanguage) -> String {
+        switch lang {
+        case .en: return "Loading"
+        case .ko: return "수집 중"
+        case .ja: return "取得中"
+        case .zh: return "加载中"
+        }
+    }
 
     public static func badgeConnected(_ lang: AppLanguage) -> String {
         switch lang {
@@ -360,7 +405,25 @@ public enum L10n {
 
     public static func localizedWindowLabel(_ window: UsageWindow, _ lang: AppLanguage) -> String {
         let id = window.id
-        // Per-model Claude limits parsed from headers like "Current week (Fable only)"; label holds the model name.
+
+        // Structured Antigravity group + windowType (supports any future model groups automatically)
+        if let group = window.windowGroup, let wType = window.windowType {
+            let suffix: String
+            switch (wType.lowercased(), lang) {
+            case ("5h", .en): suffix = "5h"
+            case ("5h", .ko): suffix = "5시간"
+            case ("5h", .ja): suffix = "5時間"
+            case ("5h", .zh): suffix = "5小时"
+            case ("weekly", .en): suffix = "Weekly"
+            case ("weekly", .ko): suffix = "주간"
+            case ("weekly", .ja): suffix = "週間"
+            case ("weekly", .zh): suffix = "每周"
+            default: suffix = wType
+            }
+            return "\(group) · \(suffix)"
+        }
+
+        // Per-model Claude limits parsed from headers like "Current week (Fable only)"
         if id.hasPrefix("claude-model-weekly-") {
             switch lang {
             case .en: return "Weekly (\(window.label))"
@@ -409,22 +472,20 @@ public enum L10n {
             case .zh: return "每周限额"
             }
         }
-        if id.contains("codex-primary") || id.contains("codex-5h") || id.contains("demo-codex-5h") {
-            switch lang {
-            case .en: return "5h Session"
-            case .ko: return "5시간 세션"
-            case .ja: return "5時間セッション"
-            case .zh: return "5小时会话"
+
+        // Codex dynamic duration formatting (respects non-5h / non-7d server durations)
+        if id.contains("codex-") || id.contains("demo-codex-") {
+            if let mins = window.durationMinutes, mins > 0 {
+                return localizedDurationLabel(minutes: mins, lang)
+            }
+            if id.contains("primary") || id.contains("5h") {
+                return localizedDurationLabel(minutes: 300, lang)
+            }
+            if id.contains("secondary") || id.contains("weekly") || id.contains("7d") {
+                return localizedDurationLabel(minutes: 10080, lang)
             }
         }
-        if id.contains("codex-secondary") || id.contains("codex-weekly") || id.contains("demo-codex-7d") {
-            switch lang {
-            case .en: return "7-Day Limit"
-            case .ko: return "7일 한도"
-            case .ja: return "7日間上限"
-            case .zh: return "7天限额"
-            }
-        }
+
         if id.contains("agy-gemini-5h") || id.contains("demo-agy-5h") {
             switch lang {
             case .en: return "Gemini · 5h"
@@ -457,26 +518,80 @@ public enum L10n {
             case .zh: return "Claude/GPT · 每周"
             }
         }
+        if id.hasPrefix("agy-session") {
+            return localizedDurationLabel(minutes: 300, lang)
+        }
+        if id.hasPrefix("agy-weekly") {
+            switch lang {
+            case .en: return "Weekly Limit"
+            case .ko: return "주간 한도"
+            case .ja: return "週間上限"
+            case .zh: return "每周限额"
+            }
+        }
+        if id.hasPrefix("agy-quota") {
+            switch lang {
+            case .en: return "Quota"
+            case .ko: return "할당량"
+            case .ja: return "クォータ"
+            case .zh: return "配额"
+            }
+        }
         return window.label
+    }
+
+    private static func localizedDurationLabel(minutes: Int, _ lang: AppLanguage) -> String {
+        if minutes >= 60 * 24 * 2 {
+            let days = Int(round(Double(minutes) / (60.0 * 24.0)))
+            switch lang {
+            case .en: return "\(days)-Day Limit"
+            case .ko: return "\(days)일 한도"
+            case .ja: return "\(days)日間上限"
+            case .zh: return "\(days)天限额"
+            }
+        }
+        if minutes >= 60 {
+            let hours = Int(round(Double(minutes) / 60.0))
+            switch lang {
+            case .en: return "\(hours)h Session"
+            case .ko: return "\(hours)시간 세션"
+            case .ja: return "\(hours)時間セッション"
+            case .zh: return "\(hours)小时会话"
+            }
+        }
+        switch lang {
+        case .en: return "\(minutes)m Session"
+        case .ko: return "\(minutes)분 세션"
+        case .ja: return "\(minutes)分セッション"
+        case .zh: return "\(minutes)分钟会话"
+        }
     }
 
     public static func localizedCredit(_ credit: CreditInfo, _ lang: AppLanguage) -> String {
         let label: String
-        if credit.label == "reset-coupon" {
+        let lower = credit.label.lowercased()
+        if lower == "reset-coupon" {
             switch lang {
             case .en: label = "Free Reset Coupon"
             case .ko: label = "무료 리셋 쿠폰"
             case .ja: label = "無料リセットクーポン"
             case .zh: label = "免费重置券"
             }
-        } else if credit.label.contains("보너스") || credit.label.lowercased().contains("extra") {
+        } else if lower == "credits-and-coupon" {
+            switch lang {
+            case .en: label = "Credits & Coupon"
+            case .ko: label = "크레딧 · 쿠폰"
+            case .ja: label = "クレジット・クーポン"
+            case .zh: label = "额度与重置券"
+            }
+        } else if lower.contains("extra") || lower.contains("bonus") || credit.label.contains("보너스") {
             switch lang {
             case .en: label = "Extra / Bonus Credits"
             case .ko: label = "추가/보너스 크레딧"
             case .ja: label = "追加/ボーナスクレジット"
             case .zh: label = "额外/赠送额度"
             }
-        } else if credit.label.lowercased().contains("ai") {
+        } else if lower.contains("ai") {
             switch lang {
             case .en: label = "AI Credits"
             case .ko: label = "AI 크레딧"
@@ -506,6 +621,131 @@ public enum L10n {
         return "\(label): \(balance)"
     }
 
+    /// Localizes structured diagnostics in all 4 supported languages (never baking prose into cache).
+    public static func diagnosticMessage(_ diagnostic: UsageDiagnostic, agent: AgentKind, _ lang: AppLanguage) -> String {
+        let cli = agent.cliBinaryName
+        switch (diagnostic, lang) {
+        case (.waitingFirstFetch, _):
+            return waitingFirstFetch(lang)
+
+        case (.timeout, .en): return "\(cli) CLI timed out. Check your connection and try Update."
+        case (.timeout, .ko): return "\(cli) CLI 응답 시간이 초과되었습니다. 네트워크 확인 후 다시 업데이트해 주세요."
+        case (.timeout, .ja): return "\(cli) CLI がタイムアウトしました。接続を確認して更新してください。"
+        case (.timeout, .zh): return "\(cli) CLI 响应超时，请检查网络后重试更新。"
+
+        case (.parseFailed, .en): return "Could not read quota output from \(cli) CLI. Try Update again."
+        case (.parseFailed, .ko): return "\(cli) CLI에서 사용량 출력을 읽지 못했습니다. 다시 업데이트해 주세요."
+        case (.parseFailed, .ja): return "\(cli) CLI の使用量出力を読み取れませんでした。再更新してください。"
+        case (.parseFailed, .zh): return "无法解析 \(cli) CLI 的用量输出，请稍后重试更新。"
+
+        case (.rateLimited, .en): return "\(agent.displayName) usage endpoint is temporarily rate limited. Try again shortly."
+        case (.rateLimited, .ko): return "\(agent.displayName) 사용량 조회가 일시적으로 제한되었습니다. 잠시 후 다시 시도해 주세요."
+        case (.rateLimited, .ja): return "\(agent.displayName) の使用量取得が一時的に制限されています。しばらくしてから再試行してください。"
+        case (.rateLimited, .zh): return "\(agent.displayName) 用量查询暂时受限，请稍后再试。"
+
+        case (.loadFailed, .en): return "\(agent.displayName) CLI could not load usage data. Check network status."
+        case (.loadFailed, .ko): return "\(agent.displayName) CLI가 사용량 데이터를 불러오지 못했습니다. 네트워크 상태를 확인해 주세요."
+        case (.loadFailed, .ja): return "\(agent.displayName) CLI が使用量データを読み込めませんでした。ネットワークを確認してください。"
+        case (.loadFailed, .zh): return "\(agent.displayName) CLI 无法加载用量数据，请检查网络连接。"
+
+        case (.noUsageLimits, .en): return "No plan usage limits available for this account (e.g. API key / usage-billed org)."
+        case (.noUsageLimits, .ko): return "현재 로그인 방식에서는 구독 사용량 한도를 제공하지 않습니다 (API 키/종량제 계정 등)."
+        case (.noUsageLimits, .ja): return "このアカウント種別ではプラン使用量上限が表示されません（APIキー/従量課金など）。"
+        case (.noUsageLimits, .zh): return "当前登录方式不提供订阅配额上限（如 API Key 或按量计费账户）。"
+
+        case (.trustRequired(let path), .en):
+            let cmd = trustCommand(workspacePath: path, cli: cli)
+            return "Folder trust required. Run the command below in Terminal and trust the workspace once (\(cmd))."
+        case (.trustRequired(let path), .ko):
+            let cmd = trustCommand(workspacePath: path, cli: cli)
+            return "폴더 신뢰 확인이 필요합니다. 터미널에서 아래 명령을 실행해 한 번만 신뢰해 주세요 (\(cmd))."
+        case (.trustRequired(let path), .ja):
+            let cmd = trustCommand(workspacePath: path, cli: cli)
+            return "フォルダの信頼確認が必要です。ターミナルで下のコマンドを実行し一度許可してください (\(cmd))."
+        case (.trustRequired(let path), .zh):
+            let cmd = trustCommand(workspacePath: path, cli: cli)
+            return "需要确认文件夹信任。请在终端运行下方命令并允许一次 (\(cmd))。"
+
+        case (.unsupportedProvider(let provider), .en):
+            return "Subscription usage limits are not available when signed in via \(provider)."
+        case (.unsupportedProvider(let provider), .ko):
+            return "\(provider) 경유 로그인에서는 구독 사용량 한도를 조회할 수 없습니다."
+        case (.unsupportedProvider(let provider), .ja):
+            return "\(provider) 経由のログインではサブスクリプション使用量上限を取得できません。"
+        case (.unsupportedProvider(let provider), .zh):
+            return "通过 \(provider) 登录时无法查询订阅配额上限。"
+
+        case (.promptNotReady, .en):
+            return "\(cli) CLI did not reach the interactive prompt. Run `\(cli)` in Terminal to finish any startup screen."
+        case (.promptNotReady, .ko):
+            return "\(cli) CLI가 입력 대기 상태에 도달하지 못했습니다. 터미널에서 `\(cli)` 실행 시 초기 안내 화면이 있는지 확인해 주세요."
+        case (.promptNotReady, .ja):
+            return "\(cli) CLI が入力プロンプトに到達しませんでした。ターミナルで `\(cli)` を実行して初期画面を確認してください。"
+        case (.promptNotReady, .zh):
+            return "\(cli) CLI 未进入输入提示符，请在终端运行 `\(cli)` 完成初始引导界面。"
+
+        case (.exitedEarly(let code, let bySignal), .en):
+            return bySignal ? "\(cli) CLI terminated by signal \(code)." : "\(cli) CLI exited unexpectedly (exit \(code))."
+        case (.exitedEarly(let code, let bySignal), .ko):
+            return bySignal ? "\(cli) CLI가 시그널(\(code))로 종료되었습니다." : "\(cli) CLI가 예기치 않게 종료되었습니다 (exit \(code))."
+        case (.exitedEarly(let code, let bySignal), .ja):
+            return bySignal ? "\(cli) CLI がシグナル \(code) で終了しました。" : "\(cli) CLI が予期せず終了しました (exit \(code))。"
+        case (.exitedEarly(let code, let bySignal), .zh):
+            return bySignal ? "\(cli) CLI 被信号 \(code) 终止。" : "\(cli) CLI 意外退出 (exit \(code))。"
+
+        case (.staleFallback, .en): return "Refresh failed (showing cached data)"
+        case (.staleFallback, .ko): return "갱신 실패 (캐시 데이터 표시 중)"
+        case (.staleFallback, .ja): return "更新失敗 (キャッシュを表示中)"
+        case (.staleFallback, .zh): return "刷新失败 (显示缓存数据)"
+
+        case (.offlineLocalSession, .en): return "Live query failed (showing last local session)"
+        case (.offlineLocalSession, .ko): return "실시간 조회 실패 (마지막 로컬 세션 표시 중)"
+        case (.offlineLocalSession, .ja): return "ライブ取得失敗 (ローカル履歴を表示中)"
+        case (.offlineLocalSession, .zh): return "实时查询失败 (显示本地历史会话)"
+
+        case (.codexNoSessions, .en): return "Codex credentials found, but no CLI or recent sessions yet."
+        case (.codexNoSessions, .ko): return "Codex 로그인 정보는 있으나 CLI 또는 최근 세션 기록이 없습니다."
+        case (.codexNoSessions, .ja): return "Codex の認証はありますが、CLI または最近のセッション履歴がありません。"
+        case (.codexNoSessions, .zh): return "检测到 Codex 登录凭据，但尚未安装 CLI 或暂无最近会话记录。"
+
+        case (.collectionFailed, _):
+            return genericError(lang)
+        }
+    }
+
+    /// Builds a POSIX-safe shell command using `$HOME/...` (tilde does not expand inside double quotes).
+    public static func trustCommand(workspacePath: String, cli: String) -> String {
+        let expandedForDoubleQuotes: String
+        if workspacePath == "~" {
+            expandedForDoubleQuotes = "$HOME"
+        } else if workspacePath.hasPrefix("~/") {
+            let suffix = String(workspacePath.dropFirst(2))
+            let escaped = suffix
+                .replacingOccurrences(of: "\\", with: "\\\\")
+                .replacingOccurrences(of: "\"", with: "\\\"")
+                .replacingOccurrences(of: "$", with: "\\$")
+                .replacingOccurrences(of: "`", with: "\\`")
+            expandedForDoubleQuotes = "$HOME/\(escaped)"
+        } else {
+            let escaped = workspacePath
+                .replacingOccurrences(of: "\\", with: "\\\\")
+                .replacingOccurrences(of: "\"", with: "\\\"")
+                .replacingOccurrences(of: "$", with: "\\$")
+                .replacingOccurrences(of: "`", with: "\\`")
+            expandedForDoubleQuotes = escaped
+        }
+        return "cd \"\(expandedForDoubleQuotes)\" && \(cli)"
+    }
+
+    public static func trustGuideMessage(_ lang: AppLanguage) -> String {
+        switch lang {
+        case .en: return "Folder trust required. Run this command in Terminal and trust the workspace once."
+        case .ko: return "폴더 신뢰 확인이 필요합니다. 터미널에서 아래 명령을 실행해 한 번만 신뢰해 주세요."
+        case .ja: return "フォルダの信頼確認が必要です。ターミナルで下のコマンドを実行し一度許可してください。"
+        case .zh: return "需要确认文件夹信任。请在终端运行下方命令并允许一次。"
+        }
+    }
+
     public static func notInstalledGuide(for agent: AgentKind, _ lang: AppLanguage) -> String {
         switch lang {
         case .en:
@@ -524,11 +764,11 @@ public enum L10n {
         case .en:
             return "Please sign in from Terminal using `\(agent.loginCommand)`, then click Update."
         case .ko:
-            return "터미널에서 `\(agent.loginCommand)`으로 로그인한 뒤 Update를 눌러주세요."
+            return "터미널에서 `\(agent.loginCommand)`으로 로그인한 뒤 업데이트를 눌러주세요."
         case .ja:
             return "ターミナルで `\(agent.loginCommand)` を実行してログイン後、更新を押してください。"
         case .zh:
-            return "请在终端运行 `\(agent.loginCommand)` 登录，然后点击 Update。"
+            return "请在终端运行 `\(agent.loginCommand)` 登录，然后点击更新。"
         }
     }
 
@@ -543,17 +783,17 @@ public enum L10n {
 
     public static func copyCommandHelp(_ lang: AppLanguage) -> String {
         switch lang {
-        case .en: return "Copy command"
-        case .ko: return "명령어 복사"
-        case .ja: return "コマンドをコピー"
-        case .zh: return "复制命令"
+        case .en: return "Copy command to clipboard"
+        case .ko: return "명령어를 클립보드에 복사"
+        case .ja: return "コマンドをクリップボードにコピー"
+        case .zh: return "复制命令到剪贴板"
         }
     }
 
     public static func openTerminalHelp(_ lang: AppLanguage) -> String {
         switch lang {
-        case .en: return "Copy command and open Terminal"
-        case .ko: return "명령어를 복사하고 터미널을 엽니다"
+        case .en: return "Copy command to clipboard and open Terminal"
+        case .ko: return "명령어를 클립보드에 복사하고 터미널을 엽니다"
         case .ja: return "コマンドをコピーしてターミナルを開く"
         case .zh: return "复制命令并打开终端"
         }
@@ -561,17 +801,17 @@ public enum L10n {
 
     public static func waitingFirstFetch(_ lang: AppLanguage) -> String {
         switch lang {
-        case .en: return "Waiting for initial refresh..."
-        case .ko: return "첫 수집 대기 중..."
-        case .ja: return "初回取得を待機中..."
-        case .zh: return "等待首次获取..."
+        case .en: return "Fetching initial usage..."
+        case .ko: return "초기 사용량 수집 중..."
+        case .ja: return "初回使用量を取得中..."
+        case .zh: return "正在获取初始用量..."
         }
     }
 
     public static func genericError(_ lang: AppLanguage) -> String {
         switch lang {
         case .en: return "Unable to load usage data. Try Update Now."
-        case .ko: return "사용량 정보를 불러오지 못했습니다. 다시 Update 해주세요."
+        case .ko: return "사용량 정보를 불러오지 못했습니다. 다시 업데이트해 주세요."
         case .ja: return "使用量を取得できませんでした。再更新をお試しください。"
         case .zh: return "无法加载用量数据，请稍后重试更新。"
         }

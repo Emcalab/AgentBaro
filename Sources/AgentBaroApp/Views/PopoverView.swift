@@ -1,3 +1,4 @@
+import ServiceManagement
 import SwiftUI
 import UsageCore
 
@@ -7,37 +8,48 @@ struct PopoverView: View {
     var scrollable: Bool = true
     var currentPopoverSize: (() -> NSSize)? = nil
     var onResizePopover: ((NSSize) -> Void)? = nil
+    var onEndResizePopover: ((NSSize) -> Void)? = nil
     var onResetPopoverSize: (() -> Void)? = nil
     var onOpenAbout: (() -> Void)? = nil
+    var onToggleLaunchAtLogin: (() -> Void)? = nil
+    var launchAtLoginStatus: (() -> SMAppService.Status)? = nil
 
     private var lang: AppLanguage { viewModel.language }
 
     var body: some View {
-        ZStack(alignment: .bottom) {
-            VStack(spacing: 0) {
-                header
+        TimelineView(.periodic(from: .now, by: 30)) { context in
+            ZStack(alignment: .bottom) {
+                VStack(spacing: 0) {
+                    header(now: context.date)
 
-                Divider()
+                    Divider()
 
-                if scrollable {
-                    ScrollView {
-                        cardsStack
+                    if scrollable {
+                        ScrollView {
+                            cardsStack(now: context.date)
+                        }
+                    } else {
+                        cardsStack(now: context.date)
                     }
-                } else {
-                    cardsStack
+
+                    Divider()
+
+                    footer
+                        .padding(.bottom, scrollable ? 6 : 0)
                 }
 
-                Divider()
-
-                footer
-            }
-
-            if scrollable, let currentPopoverSize, let onResizePopover, let onResetPopoverSize {
-                resizeOverlay(
-                    currentSize: currentPopoverSize,
-                    onResize: onResizePopover,
-                    onReset: onResetPopoverSize
-                )
+                if scrollable,
+                   let currentPopoverSize,
+                   let onResizePopover,
+                   let onEndResizePopover,
+                   let onResetPopoverSize {
+                    resizeOverlay(
+                        currentSize: currentPopoverSize,
+                        onResize: onResizePopover,
+                        onResizeEnd: onEndResizePopover,
+                        onReset: onResetPopoverSize
+                    )
+                }
             }
         }
         .frame(
@@ -52,6 +64,7 @@ struct PopoverView: View {
     private func resizeOverlay(
         currentSize: @escaping () -> NSSize,
         onResize: @escaping (NSSize) -> Void,
+        onResizeEnd: @escaping (NSSize) -> Void,
         onReset: @escaping () -> Void
     ) -> some View {
         HStack(spacing: 0) {
@@ -59,44 +72,51 @@ struct PopoverView: View {
                 edge: .bottomLeft,
                 currentSize: currentSize,
                 onResize: onResize,
+                onResizeEnd: onResizeEnd,
                 onResetSize: onReset
             )
-            .frame(width: 16, height: 14)
+            .frame(width: 14, height: 10)
             .help(L10n.resizeHelp(lang))
+            .accessibilityHidden(true)
 
             PopoverResizeHandle(
                 edge: .bottom,
                 currentSize: currentSize,
                 onResize: onResize,
+                onResizeEnd: onResizeEnd,
                 onResetSize: onReset
             )
             .frame(maxWidth: .infinity)
-            .frame(height: 7)
-            .frame(maxHeight: 14, alignment: .bottom)
+            .frame(height: 5)
+            .frame(maxHeight: 10, alignment: .bottom)
             .help(L10n.resizeHelp(lang))
+            .accessibilityHidden(true)
 
             ZStack(alignment: .bottomTrailing) {
                 PopoverResizeHandle(
                     edge: .bottomRight,
                     currentSize: currentSize,
                     onResize: onResize,
+                    onResizeEnd: onResizeEnd,
                     onResetSize: onReset
                 )
                 ResizeGripIndicator()
                     .padding(.trailing, 3)
                     .padding(.bottom, 3)
             }
-            .frame(width: 18, height: 18)
+            .frame(width: 16, height: 16)
             .help(L10n.resizeHelp(lang))
+            .accessibilityHidden(true)
         }
     }
 
-    private var cardsStack: some View {
+    private func cardsStack(now: Date) -> some View {
         VStack(spacing: 10) {
             ForEach(viewModel.snapshots) { snapshot in
                 AgentCardView(
                     snapshot: snapshot,
                     language: lang,
+                    now: now,
                     isCopied: viewModel.copiedCommandAgent == snapshot.agent,
                     onCopyCommand: { cmd in
                         viewModel.copyCommand(cmd, for: snapshot.agent)
@@ -110,7 +130,7 @@ struct PopoverView: View {
         .padding(12)
     }
 
-    private var header: some View {
+    private func header(now: Date) -> some View {
         HStack(spacing: 8) {
             Image(systemName: "gauge.with.dots.needle.67percent")
                 .font(.system(size: 14, weight: .semibold))
@@ -133,25 +153,26 @@ struct PopoverView: View {
                     .buttonStyle(.plain)
                     .help(L10n.aboutMenu(lang))
                 }
-                Text(L10n.recentUpdatedHeader(viewModel.lastUpdatedDisplayText, lang))
+                Text(L10n.recentUpdatedHeader(viewModel.lastUpdatedDisplayText(relativeTo: now), lang))
                     .font(.system(size: 10))
                     .foregroundStyle(.secondary)
             }
 
             Spacer()
 
-            Button(action: { viewModel.refreshNow() }) {
+            Button(action: { viewModel.refreshNow(manual: true) }) {
                 if viewModel.isRefreshing {
                     ProgressView()
                         .controlSize(.small)
                 } else {
-                    Label("Update", systemImage: "arrow.clockwise")
+                    Label(L10n.updateShort(lang), systemImage: "arrow.clockwise")
                         .font(.system(size: 11, weight: .medium))
                 }
             }
             .buttonStyle(.bordered)
             .controlSize(.small)
             .disabled(viewModel.isRefreshing)
+            .keyboardShortcut("r", modifiers: .command)
             .help(L10n.updateButtonHelp(lang))
         }
         .padding(.horizontal, 12)
@@ -181,9 +202,57 @@ struct PopoverView: View {
 
             Spacer()
 
-            Text(L10n.rightClickHint(lang))
-                .font(.system(size: 9.5))
-                .foregroundStyle(.tertiary)
+            Menu {
+                Menu(L10n.languageMenu(lang)) {
+                    ForEach(AppLanguage.allCases) { option in
+                        Button {
+                            viewModel.language = option
+                        } label: {
+                            if viewModel.language == option {
+                                Label(option.nativeDisplayName, systemImage: "checkmark")
+                            } else {
+                                Text(option.nativeDisplayName)
+                            }
+                        }
+                    }
+                }
+
+                if let onToggleLaunchAtLogin {
+                    let status = launchAtLoginStatus?() ?? .notRegistered
+                    Button {
+                        onToggleLaunchAtLogin()
+                    } label: {
+                        let title = status == .requiresApproval
+                            ? L10n.launchAtLoginApproval(lang)
+                            : L10n.launchAtLogin(lang)
+                        if status == .enabled {
+                            Label(title, systemImage: "checkmark")
+                        } else {
+                            Text(title)
+                        }
+                    }
+                }
+
+                if let onResetPopoverSize {
+                    Button(L10n.resetWindowSize(lang)) {
+                        onResetPopoverSize()
+                    }
+                }
+
+                if let onOpenAbout {
+                    Divider()
+                    Button(L10n.aboutMenu(lang)) {
+                        onOpenAbout()
+                    }
+                }
+            } label: {
+                Image(systemName: "gearshape")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+            }
+            .menuStyle(.borderlessButton)
+            .fixedSize()
+            .help(L10n.settingsMenu(lang))
 
             Button(L10n.quitShort(lang)) {
                 onQuit()
@@ -191,6 +260,7 @@ struct PopoverView: View {
             .buttonStyle(.plain)
             .font(.system(size: 11))
             .foregroundStyle(.secondary)
+            .keyboardShortcut("q", modifiers: .command)
             .padding(.trailing, scrollable ? 12 : 0)
         }
         .padding(.horizontal, 12)

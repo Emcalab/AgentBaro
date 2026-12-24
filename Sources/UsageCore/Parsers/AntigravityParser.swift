@@ -1,6 +1,9 @@
 import Foundation
 
 public enum AntigravityParser {
+    private static let dollarRegex = try! NSRegularExpression(pattern: "\\$\\s*\\d+(?:\\.\\d+)?")
+    private static let creditsRegex = try! NSRegularExpression(pattern: "(\\d[\\d,]*)\\s*credits?", options: [.caseInsensitive])
+
     public struct ParsedAntigravityUsage: Sendable, Equatable {
         public let planName: String?
         public let windows: [UsageWindow]
@@ -10,23 +13,17 @@ public enum AntigravityParser {
     /// Parses official `agy usage --json` output into structured usage windows and reset dates.
     public static func parseUsageJSON(_ rawOutput: String) -> ParsedAntigravityUsage? {
         let clean = ANSIStripper.strip(rawOutput).trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let start = clean.firstIndex(of: "{"),
-              let end = clean.lastIndex(of: "}"),
-              start < end,
-              let data = String(clean[start...end]).data(using: .utf8),
-              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+        guard let root = ParserHelpers.extractJSONObject(from: clean, matching: { obj in
+            (obj["command"] as? [String: Any])?["data"] != nil
+        }),
               let command = root["command"] as? [String: Any],
               let commandData = command["data"] as? [String: Any],
               let groups = commandData["groups"] as? [[String: Any]] else {
             return nil
         }
 
-        let isoWithFractional = ISO8601DateFormatter()
-        isoWithFractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        let isoStandard = ISO8601DateFormatter()
-        isoStandard.formatOptions = [.withInternetDateTime]
-
         var windows: [UsageWindow] = []
+        var seenIDs = Set<String>()
 
         for group in groups {
             let groupName = (group["name"] as? String) ?? "Models"
@@ -43,31 +40,55 @@ public enum AntigravityParser {
             }
 
             for bucket in sortedBuckets {
-                guard let remainingFraction = doubleValue(bucket["remaining_fraction"]) else { continue }
-                let usedPercent = max(0, min(100, (1.0 - remainingFraction) * 100.0))
-                let bucketID = (bucket["id"] as? String) ?? "\(shortGroup)-\(windows.count)"
-                let windowType = (bucket["window"] as? String) ?? ""
+                guard let remainingFraction = ParserHelpers.doubleValue(bucket["remaining_fraction"]) else { continue }
+                let usedPercent = ((1.0 - remainingFraction) * 100.0).safePercent
+                let rawBucketID = (bucket["id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let windowType = ((bucket["window"] as? String) ?? "").lowercased()
+
+                let baseID: String
+                if let rawBucketID, !rawBucketID.isEmpty {
+                    let candidate = "agy-\(rawBucketID)"
+                    baseID = seenIDs.contains(candidate)
+                        ? "agy-\(ParserHelpers.slug(shortGroup))-\(rawBucketID)"
+                        : candidate
+                } else {
+                    baseID = "agy-\(ParserHelpers.slug(shortGroup))-\(windowType.isEmpty ? "quota" : windowType)"
+                }
+
+                let finalID = seenIDs.contains(baseID) ? "\(baseID)-\(windows.count)" : baseID
+                seenIDs.insert(finalID)
 
                 let windowSuffix: String
+                let durationMinutes: Int?
                 switch windowType {
-                case "5h": windowSuffix = "5시간"
-                case "weekly": windowSuffix = "주간"
-                default: windowSuffix = (bucket["name"] as? String) ?? windowType
+                case "5h":
+                    windowSuffix = "5h"
+                    durationMinutes = 300
+                case "weekly":
+                    windowSuffix = "Weekly"
+                    durationMinutes = 10080
+                default:
+                    windowSuffix = (bucket["name"] as? String) ?? windowType
+                    durationMinutes = nil
                 }
 
                 var resetDate: Date?
                 if let resetStr = bucket["reset_time"] as? String, !resetStr.isEmpty {
-                    resetDate = isoWithFractional.date(from: resetStr) ?? isoStandard.date(from: resetStr)
+                    resetDate = ParserHelpers.dateFromISO8601(resetStr)
                 }
 
-                let resetDesc: String? = (resetDate == nil && usedPercent == 0) ? "미사용 (100% 남음)" : nil
+                let isUnused = (resetDate == nil && usedPercent == 0)
 
                 windows.append(UsageWindow(
-                    id: "agy-\(bucketID)",
+                    id: finalID,
                     label: "\(shortGroup) · \(windowSuffix)",
                     usedPercent: usedPercent,
                     resetsAt: resetDate,
-                    resetDescription: resetDesc
+                    resetDescription: isUnused ? "Unused (100% left)" : nil,
+                    durationMinutes: durationMinutes,
+                    windowGroup: shortGroup,
+                    windowType: windowType.isEmpty ? nil : windowType,
+                    isUnusedFull: isUnused
                 ))
             }
         }
@@ -82,7 +103,7 @@ public enum AntigravityParser {
             return jsonParsed
         }
 
-        let clean = ANSIStripper.strip(rawOutput)
+        let clean = rawOutput.contains("\u{1B}") ? TerminalScreen.renderVisible(rawOutput) : rawOutput
         let lines = clean.split(whereSeparator: \.isNewline).map {
             $0.trimmingCharacters(in: .whitespaces)
         }.filter { !$0.isEmpty }
@@ -95,41 +116,49 @@ public enum AntigravityParser {
             let lower = line.lowercased()
 
             if planName == nil {
-                if lower.contains("ai ultra") || lower.contains("ultra") { planName = "AI Ultra" }
+                if lower.contains("ai ultra") || lower.contains("ultra plan") { planName = "AI Ultra" }
                 else if lower.contains("ai pro") || lower.contains("pro plan") { planName = "AI Pro" }
-                else if lower.contains("plus") { planName = "Plus" }
+                else if lower.contains("ai plus") || lower.contains("plus plan") { planName = "Plus" }
                 else if lower.contains("free") && (lower.contains("tier") || lower.contains("plan")) { planName = "Free" }
             }
 
             if (lower.contains("credit") || lower.contains("coupon") || lower.contains("bonus")) && credit == nil {
                 if let balance = extractCreditValue(from: line) {
-                    credit = CreditInfo(label: "AI 크레딧", balanceText: balance)
+                    credit = CreditInfo(label: "ai-credits", balanceText: balance)
                 }
             }
 
-            if let pct = extractPercent(from: line) {
-                let isRemaining = lower.contains("left") || lower.contains("remaining")
-                let used = isRemaining ? (100 - pct) : pct
-                let resetDesc = extractResetDescription(from: line)
-                    ?? (index + 1 < lines.count ? extractResetDescription(from: lines[index + 1]) : nil)
+            if let pctMatch = ParserHelpers.extractPercent(from: line) {
+                let isRemaining = pctMatch.isRemaining ?? (lower.contains("left") || lower.contains("remaining"))
+                let used = (isRemaining ? (100 - pctMatch.value) : pctMatch.value).safePercent
+                let resetDesc = ParserHelpers.extractResetDescription(from: line)
+                    ?? (index + 1 < lines.count ? ParserHelpers.extractResetDescription(from: lines[index + 1]) : nil)
 
-                let (id, label): (String, String)
+                let (id, label, wType, mins): (String, String, String, Int?)
                 if lower.contains("5h") || lower.contains("5-hour") || lower.contains("five hour") || lower.contains("rolling") || lower.contains("session") {
-                    (id, label) = ("agy-session-\(windows.count)", "5시간 세션")
+                    (id, label, wType, mins) = ("agy-session", "5h Session", "5h", 300)
                 } else if lower.contains("weekly") || lower.contains("7-day") || lower.contains("7d") || lower.contains("week") {
-                    (id, label) = ("agy-weekly-\(windows.count)", "주간 한도")
+                    (id, label, wType, mins) = ("agy-weekly", "Weekly Limit", "weekly", 10080)
                 } else if lower.contains("quota") || lower.contains("usage") || lower.contains("limit") || lower.contains("left") || lower.contains("used") {
-                    (id, label) = ("agy-quota-\(windows.count)", "할당량")
+                    (id, label, wType, mins) = ("agy-quota", "Quota", "quota", nil)
                 } else {
                     continue
                 }
 
-                windows.append(UsageWindow(
+                let window = UsageWindow(
                     id: id,
                     label: label,
                     usedPercent: used,
-                    resetDescription: resetDesc
-                ))
+                    resetDescription: resetDesc,
+                    durationMinutes: mins,
+                    windowGroup: nil,
+                    windowType: wType
+                )
+                if let existingIdx = windows.firstIndex(where: { $0.id == id }) {
+                    windows[existingIdx] = window
+                } else {
+                    windows.append(window)
+                }
             }
         }
 
@@ -160,42 +189,15 @@ public enum AntigravityParser {
         return rawName
     }
 
-    private static func doubleValue(_ any: Any?) -> Double? {
-        if let d = any as? Double { return d }
-        if let i = any as? Int { return Double(i) }
-        if let s = any as? String { return Double(s) }
-        return nil
-    }
-
-    private static func extractPercent(from line: String) -> Double? {
-        guard let regex = try? NSRegularExpression(pattern: "(\\d+(?:\\.\\d+)?)\\s*%"),
-              let match = regex.firstMatch(in: line, range: NSRange(line.startIndex..., in: line)),
-              let range = Range(match.range(at: 1), in: line) else {
-            return nil
-        }
-        return Double(line[range])
-    }
-
-    private static func extractResetDescription(from line: String) -> String? {
-        guard let regex = try? NSRegularExpression(pattern: "(?:resets?|renews?)\\s*(?:in|at|on)?\\s*:?\\s*([^)\\n]+)", options: [.caseInsensitive]),
-              let match = regex.firstMatch(in: line, range: NSRange(line.startIndex..., in: line)),
-              let range = Range(match.range(at: 1), in: line) else {
-            return nil
-        }
-        let cleaned = line[range].trimmingCharacters(in: CharacterSet(charactersIn: " ()[].,"))
-        return cleaned.isEmpty ? nil : cleaned
-    }
-
     private static func extractCreditValue(from line: String) -> String? {
-        if let regex = try? NSRegularExpression(pattern: "\\$\\s*\\d+(?:\\.\\d+)?"),
-           let match = regex.firstMatch(in: line, range: NSRange(line.startIndex..., in: line)),
-           let range = Range(match.range, in: line) {
-            return String(line[range]).replacingOccurrences(of: " ", with: "")
+        let range = NSRange(line.startIndex..., in: line)
+        if let match = dollarRegex.firstMatch(in: line, range: range),
+           let r = Range(match.range, in: line) {
+            return String(line[r]).replacingOccurrences(of: " ", with: "")
         }
-        if let regex = try? NSRegularExpression(pattern: "(\\d[\\d,]*)\\s*credits?", options: [.caseInsensitive]),
-           let match = regex.firstMatch(in: line, range: NSRange(line.startIndex..., in: line)),
-           let range = Range(match.range, in: line) {
-            return String(line[range])
+        if let match = creditsRegex.firstMatch(in: line, range: range),
+           let r = Range(match.range, in: line) {
+            return String(line[r])
         }
         return nil
     }
