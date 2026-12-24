@@ -64,7 +64,14 @@ fi
 
 if [[ "${UNIVERSAL:-0}" == "1" ]]; then
   echo "==> Verifying universal binary slices (arm64 + x86_64)..."
-  lipo -verify_arch arm64 x86_64 "$BIN_PATH"
+  ARCHS="$(lipo -archs "$BIN_PATH")"
+  for req in arm64 x86_64; do
+    if [[ " $ARCHS " != *" $req "* ]]; then
+      echo "Error: missing architecture slice '$req' in $BIN_PATH (got: $ARCHS)" >&2
+      exit 1
+    fi
+  done
+  echo "    Verified architectures: $ARCHS"
 fi
 
 if [[ ! -f "$ICON_ICNS" || "${FORCE_RENDER_ICON:-0}" == "1" ]]; then
