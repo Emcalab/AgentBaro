@@ -1,6 +1,17 @@
 import Foundation
 
 public struct CodexProvider: AgentProvider {
+    private static let ioQueue = DispatchQueue(
+        label: "dev.agentbaro.provider.codex",
+        qos: .utility,
+        attributes: .concurrent
+    )
+
+    /// Read at most the trailing 128 KB of a session JSONL file to avoid multi-hundred-MB spikes.
+    private static let maxTailReadBytes: UInt64 = 128 * 1024
+    /// When the `codex` CLI binary is missing, ignore local sessions older than 24 hours.
+    private static let uninstalledSessionMaxAge: TimeInterval = 24 * 3600
+
     public let kind: AgentKind = .codex
     private let runner: CommandRunner
     private let codexHomeURL: URL
@@ -8,12 +19,21 @@ public struct CodexProvider: AgentProvider {
 
     public init(
         runner: CommandRunner = .shared,
-        codexHomeURL: URL = URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent(".codex"),
+        codexHomeURL: URL? = nil,
         workingDirectory: URL? = nil
     ) {
         self.runner = runner
-        self.codexHomeURL = codexHomeURL
+        self.codexHomeURL = codexHomeURL ?? CodexProvider.defaultCodexHomeURL
         self.workingDirectory = workingDirectory ?? CodexProvider.defaultWorkingDirectory
+    }
+
+    public static var defaultCodexHomeURL: URL {
+        if let envHome = ProcessInfo.processInfo.environment["CODEX_HOME"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !envHome.isEmpty {
+            return URL(fileURLWithPath: envHome, isDirectory: true)
+        }
+        return URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent(".codex", isDirectory: true)
     }
 
     /// Dedicated empty folder so Codex CLI never starts in `/` when AgentBaro is launched from Finder.
@@ -26,128 +46,124 @@ public struct CodexProvider: AgentProvider {
     }
 
     public func fetchUsage() async -> AgentUsageSnapshot {
-        await Task.detached(priority: .utility) {
-            self.collectSync()
-        }.value
+        await withCheckedContinuation { continuation in
+            Self.ioQueue.async {
+                continuation.resume(returning: self.collectSync())
+            }
+        }
     }
 
     private func collectSync() -> AgentUsageSnapshot {
         let fm = FileManager.default
         let binaryPath = runner.findBinary(named: kind.cliBinaryName)
-        let authFile = codexHomeURL.appendingPathComponent("auth.json")
-        let hasLocalAuth = fm.fileExists(atPath: authFile.path)
-
-        // Read local ~/.codex/sessions JSONL as offline fallback only
-        let sessionResult = readLatestSessionUsage()
 
         if let binaryPath {
-            if !hasLocalAuth && sessionResult == nil {
-                return AgentUsageSnapshot(
-                    agent: .codex,
-                    state: .notLoggedIn,
-                    detailMessage: "터미널에서 `codex login`으로 로그인해 주세요."
-                )
-            }
+            try? fm.createDirectory(
+                at: workingDirectory,
+                withIntermediateDirectories: true,
+                attributes: [.posixPermissions: 0o700]
+            )
 
-            try? fm.createDirectory(at: workingDirectory, withIntermediateDirectories: true)
+            // 1. Primary: live zero-token 2-step JSON-RPC query via `codex app-server --listen stdio://`.
+            // Always try RPC directly (supports Keychain-backed auth even without `~/.codex/auth.json`).
+            let initReq = Self.jsonRPCString([
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": [
+                    "clientInfo": [
+                        "name": "agentbaro",
+                        "version": AppMetadata.version
+                    ]
+                ]
+            ])
+            let initializedNotif = Self.jsonRPCString([
+                "jsonrpc": "2.0",
+                "method": "initialized",
+                "params": [String: String]()
+            ])
+            let rateLimitsReq = Self.jsonRPCString([
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "account/rateLimits/read",
+                "params": [String: String]()
+            ])
 
-            // 1. Primary: live zero-token JSON-RPC query via `codex app-server --listen stdio://`
-            // This returns exact real-time server quotas (including usage from web/desktop/other devices)
-            // plus free reset coupons (`rateLimitResetCredits`).
-            let rpcRequests = [
-                "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"clientInfo\":{\"name\":\"agentbaro\",\"version\":\"\(AppMetadata.version)\"}}}",
-                "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}",
-                "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"account/rateLimits/read\",\"params\":{}}"
-            ]
-            let rpcResult = runner.runJSONRPC(
+            let rpcResult = runner.runJSONRPCStaged(
                 executablePath: binaryPath,
                 arguments: ["app-server", "--listen", "stdio://"],
-                requests: rpcRequests,
-                responseID: 2,
+                steps: [
+                    CommandRunner.JSONRPCStep(messages: [initReq], expectResponseID: 1),
+                    CommandRunner.JSONRPCStep(messages: [initializedNotif, rateLimitsReq], expectResponseID: 2)
+                ],
                 workingDirectory: workingDirectory,
                 timeoutSeconds: 10
             )
 
-            if CodexParser.looksLoggedOut(rpcResult.combinedOutput) {
-                return AgentUsageSnapshot(
-                    agent: .codex,
-                    state: .notLoggedIn,
-                    detailMessage: "터미널에서 `codex login`으로 로그인해 주세요."
-                )
-            }
-
-            if let parsed = CodexParser.parseAppServerRateLimits(rpcResult.stdout) {
+            // Parse positive stdout payload FIRST before checking stderr for logged-out text.
+            if let parsed = CodexParser.parseAppServerRateLimits(rpcResult.stdout, expectedID: 2) {
                 return makeSnapshot(from: parsed, source: "codex app-server", updatedAt: Date(), isStale: false)
             }
 
-            // 2. Secondary fallback: interactive `/status` PTY in dedicated workspace (for older codex CLIs)
-            let ptyResult = runner.runInteractivePTY(
-                executablePath: binaryPath,
-                arguments: [],
-                workingDirectory: workingDirectory,
-                initialDelaySeconds: 1.5,
-                sendInput: "/status\r",
-                timeoutSeconds: 9
-            ) { output in
-                CodexParser.looksLoggedOut(output) || CodexParser.parseCLIStatusOutput(output) != nil
+            if CodexParser.looksLoggedOut(rpcResult.combinedOutput) {
+                return AgentUsageSnapshot(agent: .codex, state: .notLoggedIn)
             }
 
-            if CodexParser.looksLoggedOut(ptyResult.stdout) {
-                return AgentUsageSnapshot(
-                    agent: .codex,
-                    state: .notLoggedIn,
-                    detailMessage: "터미널에서 `codex login`으로 로그인해 주세요."
-                )
+            // 2. Offline fallback (lazy — only read `~/.codex/sessions` if live `app-server` failed
+            //    and the recorded session is recent enough to avoid masking errors with months-old logs).
+            if let session = readLatestSessionUsage() {
+                let recordedAt = session.recordedAt ?? session.fileDate
+                if Date().timeIntervalSince(recordedAt) < UsageCollector.defaultMaxStaleAge {
+                    return makeSnapshot(
+                        from: session.parsed,
+                        source: "local-codex-sessions",
+                        updatedAt: recordedAt,
+                        isStale: true,
+                        diagnostic: .offlineLocalSession
+                    )
+                }
             }
 
-            if let parsed = CodexParser.parseCLIStatusOutput(ptyResult.stdout) {
-                return makeSnapshot(from: parsed, source: "codex CLI", updatedAt: Date(), isStale: false)
+            let authFile = codexHomeURL.appendingPathComponent("auth.json")
+            if !fm.fileExists(atPath: authFile.path) && !rpcResult.timedOut {
+                return AgentUsageSnapshot(agent: .codex, state: .notLoggedIn)
             }
 
-            // 3. Offline fallback: local session JSONL, explicitly marked stale if outdated
-            if let session = sessionResult {
-                let stale = Date().timeIntervalSince(session.fileDate) >= 900
+            return AgentUsageSnapshot(
+                agent: .codex,
+                state: .error,
+                diagnostic: rpcResult.timedOut ? .timeout : .parseFailed
+            )
+        }
+
+        // 3. No `codex` CLI binary in PATH: show recent local session data if fresh (< 24h),
+        // otherwise report `.notInstalled` so uninstalled CLIs don't show months-old quotas.
+        if let session = readLatestSessionUsage() {
+            let recordedAt = session.recordedAt ?? session.fileDate
+            if Date().timeIntervalSince(recordedAt) < Self.uninstalledSessionMaxAge {
+                let stale = Date().timeIntervalSince(recordedAt) >= 900
                 return makeSnapshot(
                     from: session.parsed,
-                    source: "로컬 세션 로그",
-                    updatedAt: session.fileDate,
+                    source: "local-codex-sessions",
+                    updatedAt: recordedAt,
                     isStale: stale,
-                    detailMessage: stale ? "실시간 조회 실패 (마지막 로컬 세션 표시 중)" : nil
+                    diagnostic: stale ? .offlineLocalSession : nil
                 )
             }
+        }
 
+        let authFile = codexHomeURL.appendingPathComponent("auth.json")
+        if fm.fileExists(atPath: authFile.path) {
             return AgentUsageSnapshot(
                 agent: .codex,
                 state: .error,
-                detailMessage: (rpcResult.timedOut || ptyResult.timedOut)
-                    ? "codex CLI 응답 시간 초과. 잠시 후 다시 Update 해주세요."
-                    : "codex CLI에서 사용량 정보를 찾지 못했습니다."
-            )
-        }
-
-        // 4. No `codex` CLI binary in PATH: support reading existing ~/.codex local session data
-        if let session = sessionResult {
-            let stale = Date().timeIntervalSince(session.fileDate) >= 900
-            return makeSnapshot(
-                from: session.parsed,
-                source: "로컬 세션 (~/.codex)",
-                updatedAt: session.fileDate,
-                isStale: stale
-            )
-        }
-
-        if hasLocalAuth {
-            return AgentUsageSnapshot(
-                agent: .codex,
-                state: .error,
-                detailMessage: "Codex 로그인 정보는 있으나 아직 사용량 세션 기록이 없습니다. Codex를 한 번 실행하거나 CLI를 설치해 주세요."
+                diagnostic: .codexNoSessions
             )
         }
 
         return AgentUsageSnapshot(
             agent: .codex,
-            state: .notInstalled,
-            detailMessage: "Codex CLI가 설치되어 있지 않습니다. 설치 후 `codex login`으로 로그인해 주세요."
+            state: .notInstalled
         )
     }
 
@@ -156,7 +172,7 @@ public struct CodexProvider: AgentProvider {
         source: String,
         updatedAt: Date,
         isStale: Bool,
-        detailMessage: String? = nil
+        diagnostic: UsageDiagnostic? = nil
     ) -> AgentUsageSnapshot {
         AgentUsageSnapshot(
             agent: .codex,
@@ -164,19 +180,19 @@ public struct CodexProvider: AgentProvider {
             planName: parsed.planName,
             windows: parsed.windows,
             credit: parsed.credit,
-            detailMessage: detailMessage,
+            diagnostic: diagnostic,
             sourceDescription: source,
             updatedAt: updatedAt,
             isStale: isStale
         )
     }
 
-    private func readLatestSessionUsage() -> (parsed: CodexParser.ParsedCodexUsage, fileDate: Date)? {
+    private func readLatestSessionUsage() -> (parsed: CodexParser.ParsedCodexUsage, recordedAt: Date?, fileDate: Date)? {
         let sessionsDir = codexHomeURL.appendingPathComponent("sessions")
         let fm = FileManager.default
         guard let enumerator = fm.enumerator(
             at: sessionsDir,
-            includingPropertiesForKeys: [.contentModificationDateKey, .isRegularFileKey],
+            includingPropertiesForKeys: [.contentModificationDateKey, .isRegularFileKey, .isSymbolicLinkKey],
             options: [.skipsHiddenFiles]
         ) else {
             return nil
@@ -185,19 +201,55 @@ public struct CodexProvider: AgentProvider {
         var files: [(url: URL, modDate: Date)] = []
         for case let fileURL as URL in enumerator {
             guard fileURL.pathExtension == "jsonl" else { continue }
-            let values = try? fileURL.resourceValues(forKeys: [.contentModificationDateKey])
-            let modDate = values?.contentModificationDate ?? .distantPast
+            guard let values = try? fileURL.resourceValues(
+                forKeys: [.contentModificationDateKey, .isRegularFileKey, .isSymbolicLinkKey]
+            ),
+                  values.isRegularFile == true,
+                  values.isSymbolicLink != true else {
+                continue
+            }
+            let modDate = values.contentModificationDate ?? .distantPast
             files.append((fileURL, modDate))
         }
 
         files.sort { $0.modDate > $1.modDate }
 
         for item in files.prefix(8) {
-            if let content = try? String(contentsOf: item.url, encoding: .utf8),
-               let parsed = CodexParser.parseSessionJSONL(content) {
-                return (parsed, item.modDate)
+            guard let tailText = readFileTail(at: item.url, maxBytes: Self.maxTailReadBytes),
+                  let parsed = CodexParser.parseSessionJSONLWithTimestamp(tailText) else {
+                continue
             }
+            return (parsed.usage, parsed.recordedAt, item.modDate)
         }
         return nil
+    }
+
+    private func readFileTail(at url: URL, maxBytes: UInt64) -> String? {
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? handle.close() }
+
+        let fileSize: UInt64
+        do {
+            fileSize = try handle.seekToEnd()
+        } catch {
+            return nil
+        }
+
+        let startOffset = fileSize > maxBytes ? (fileSize - maxBytes) : 0
+        do {
+            try handle.seek(toOffset: startOffset)
+            let data = try handle.readToEnd() ?? Data()
+            return String(decoding: data, as: UTF8.self)
+        } catch {
+            return nil
+        }
+    }
+
+    private static func jsonRPCString(_ object: [String: Any]) -> String {
+        guard let data = try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]),
+              let str = String(data: data, encoding: .utf8) else {
+            return "{}"
+        }
+        return str
     }
 }

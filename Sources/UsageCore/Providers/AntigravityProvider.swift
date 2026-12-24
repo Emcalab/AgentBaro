@@ -1,6 +1,12 @@
 import Foundation
 
 public struct AntigravityProvider: AgentProvider {
+    private static let ioQueue = DispatchQueue(
+        label: "dev.agentbaro.provider.antigravity",
+        qos: .utility,
+        attributes: .concurrent
+    )
+
     public let kind: AgentKind = .antigravity
     private let runner: CommandRunner
 
@@ -9,17 +15,18 @@ public struct AntigravityProvider: AgentProvider {
     }
 
     public func fetchUsage() async -> AgentUsageSnapshot {
-        await Task.detached(priority: .utility) {
-            self.collectSync()
-        }.value
+        await withCheckedContinuation { continuation in
+            Self.ioQueue.async {
+                continuation.resume(returning: self.collectSync())
+            }
+        }
     }
 
     private func collectSync() -> AgentUsageSnapshot {
         guard let binaryPath = runner.findBinary(named: kind.cliBinaryName) else {
             return AgentUsageSnapshot(
                 agent: .antigravity,
-                state: .notInstalled,
-                detailMessage: "Antigravity CLI(`agy`)가 설치되어 있지 않습니다. 설치 후 `agy login`으로 로그인해 주세요."
+                state: .notInstalled
             )
         }
 
@@ -30,18 +37,8 @@ public struct AntigravityProvider: AgentProvider {
             timeoutSeconds: 12
         )
 
-        let combined = result.combinedOutput
-
-        if AntigravityParser.looksLoggedOut(combined) {
-            return AgentUsageSnapshot(
-                agent: .antigravity,
-                state: .notLoggedIn,
-                detailMessage: "터미널에서 `agy login`으로 로그인해 주세요."
-            )
-        }
-
-        if let parsed = AntigravityParser.parseUsageJSON(result.stdout)
-            ?? AntigravityParser.parseUsageOutput(combined) {
+        // Parse structured JSON from stdout FIRST before loose logged-out checks on stderr.
+        if let parsed = AntigravityParser.parseUsageJSON(result.stdout) {
             return AgentUsageSnapshot(
                 agent: .antigravity,
                 state: .ready,
@@ -53,12 +50,30 @@ public struct AntigravityProvider: AgentProvider {
             )
         }
 
+        let combined = result.combinedOutput
+        if let parsed = AntigravityParser.parseUsageOutput(combined) {
+            return AgentUsageSnapshot(
+                agent: .antigravity,
+                state: .ready,
+                planName: parsed.planName,
+                windows: parsed.windows,
+                credit: parsed.credit,
+                sourceDescription: "agy usage",
+                updatedAt: Date()
+            )
+        }
+
+        if AntigravityParser.looksLoggedOut(combined) {
+            return AgentUsageSnapshot(
+                agent: .antigravity,
+                state: .notLoggedIn
+            )
+        }
+
         return AgentUsageSnapshot(
             agent: .antigravity,
             state: .error,
-            detailMessage: result.timedOut
-                ? "agy usage 응답 시간 초과. 네트워크 연결 후 다시 Update 해주세요."
-                : "agy usage 출력을 파싱하지 못했습니다."
+            diagnostic: result.timedOut ? .timeout : .parseFailed
         )
     }
 }

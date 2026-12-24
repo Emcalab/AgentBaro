@@ -7,6 +7,7 @@
 DerivedData/
 dist/
 build/
+.qa-artifacts/
 *.app
 *.dmg
 *.zip

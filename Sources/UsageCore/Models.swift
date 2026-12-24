@@ -1,5 +1,13 @@
 import Foundation
 
+public extension Double {
+    /// Clamps any floating-point percentage safely into `0...100`, turning `NaN` / `±∞` into `0`.
+    var safePercent: Double {
+        guard isFinite else { return 0 }
+        return min(max(self, 0), 100)
+    }
+}
+
 public enum AgentKind: String, Codable, CaseIterable, Identifiable, Sendable {
     case claude
     case codex
@@ -33,7 +41,7 @@ public enum AgentKind: String, Codable, CaseIterable, Identifiable, Sendable {
 
     public var loginCommand: String {
         switch self {
-        case .claude: return "claude login"
+        case .claude: return "claude auth login"
         case .codex: return "codex login"
         case .antigravity: return "agy login"
         }
@@ -49,10 +57,40 @@ public enum AgentKind: String, Codable, CaseIterable, Identifiable, Sendable {
 }
 
 public enum AgentAuthState: String, Codable, Sendable, Equatable {
+    case loading
     case ready
     case notInstalled
     case notLoggedIn
     case error
+}
+
+/// Structured, localizable diagnostic reason attached to error or stale snapshots.
+public enum UsageDiagnostic: Codable, Sendable, Equatable {
+    case waitingFirstFetch
+    case timeout
+    case parseFailed
+    case rateLimited
+    case loadFailed
+    case noUsageLimits
+    case trustRequired(workspacePath: String)
+    case unsupportedProvider(provider: String)
+    case promptNotReady
+    case exitedEarly(code: Int32, bySignal: Bool)
+    case staleFallback
+    case offlineLocalSession
+    case codexNoSessions
+    case collectionFailed
+
+    /// Whether a transient failure may safely fall back to recent cached data.
+    public var isTransient: Bool {
+        switch self {
+        case .timeout, .parseFailed, .rateLimited, .loadFailed, .staleFallback,
+             .offlineLocalSession, .collectionFailed, .promptNotReady, .exitedEarly:
+            return true
+        case .waitingFirstFetch, .noUsageLimits, .trustRequired, .unsupportedProvider, .codexNoSessions:
+            return false
+        }
+    }
 }
 
 public struct UsageWindow: Codable, Sendable, Equatable, Identifiable {
@@ -61,23 +99,78 @@ public struct UsageWindow: Codable, Sendable, Equatable, Identifiable {
     public let usedPercent: Double
     public let resetsAt: Date?
     public let resetDescription: String?
+    public let durationMinutes: Int?
+    public let windowGroup: String?
+    public let windowType: String?
+    public let isUnusedFull: Bool
 
     public init(
         id: String,
         label: String,
         usedPercent: Double,
         resetsAt: Date? = nil,
-        resetDescription: String? = nil
+        resetDescription: String? = nil,
+        durationMinutes: Int? = nil,
+        windowGroup: String? = nil,
+        windowType: String? = nil,
+        isUnusedFull: Bool = false
     ) {
         self.id = id
         self.label = label
-        self.usedPercent = min(max(usedPercent, 0), 100)
+        self.usedPercent = usedPercent.safePercent
         self.resetsAt = resetsAt
         self.resetDescription = resetDescription
+        self.durationMinutes = durationMinutes
+        self.windowGroup = windowGroup
+        self.windowType = windowType
+        self.isUnusedFull = isUnusedFull
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, label, usedPercent, resetsAt, resetDescription
+        case durationMinutes, windowGroup, windowType, isUnusedFull
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let id = try container.decode(String.self, forKey: .id)
+        let label = try container.decode(String.self, forKey: .label)
+        let rawPercent = try container.decode(Double.self, forKey: .usedPercent)
+        guard rawPercent.isFinite else {
+            throw DecodingError.dataCorruptedError(
+                forKey: .usedPercent,
+                in: container,
+                debugDescription: "Non-finite usage percentage"
+            )
+        }
+        let resetsAt = try container.decodeIfPresent(Date.self, forKey: .resetsAt)
+        let resetDescription = try container.decodeIfPresent(String.self, forKey: .resetDescription)
+        let durationMinutes = try container.decodeIfPresent(Int.self, forKey: .durationMinutes)
+        let windowGroup = try container.decodeIfPresent(String.self, forKey: .windowGroup)
+        let windowType = try container.decodeIfPresent(String.self, forKey: .windowType)
+        let isUnusedFull = try container.decodeIfPresent(Bool.self, forKey: .isUnusedFull) ?? false
+
+        self.init(
+            id: id,
+            label: label,
+            usedPercent: rawPercent,
+            resetsAt: resetsAt,
+            resetDescription: resetDescription,
+            durationMinutes: durationMinutes,
+            windowGroup: windowGroup,
+            windowType: windowType,
+            isUnusedFull: isUnusedFull
+        )
     }
 
     public var remainingPercent: Double {
-        max(0, 100 - usedPercent)
+        max(0, 100 - usedPercent.safePercent)
+    }
+
+    /// True when the window has a known reset timestamp that is already in the past.
+    public func isExpired(relativeTo now: Date = Date()) -> Bool {
+        guard let resetsAt else { return false }
+        return resetsAt <= now
     }
 }
 
@@ -100,6 +193,7 @@ public struct AgentUsageSnapshot: Codable, Sendable, Equatable, Identifiable {
     public let planName: String?
     public let windows: [UsageWindow]
     public let credit: CreditInfo?
+    public let diagnostic: UsageDiagnostic?
     public let detailMessage: String?
     public let sourceDescription: String?
     public let updatedAt: Date
@@ -111,6 +205,7 @@ public struct AgentUsageSnapshot: Codable, Sendable, Equatable, Identifiable {
         planName: String? = nil,
         windows: [UsageWindow] = [],
         credit: CreditInfo? = nil,
+        diagnostic: UsageDiagnostic? = nil,
         detailMessage: String? = nil,
         sourceDescription: String? = nil,
         updatedAt: Date = Date(),
@@ -121,6 +216,7 @@ public struct AgentUsageSnapshot: Codable, Sendable, Equatable, Identifiable {
         self.planName = planName
         self.windows = windows
         self.credit = credit
+        self.diagnostic = diagnostic
         self.detailMessage = detailMessage
         self.sourceDescription = sourceDescription
         self.updatedAt = updatedAt
@@ -128,27 +224,62 @@ public struct AgentUsageSnapshot: Codable, Sendable, Equatable, Identifiable {
     }
 
     public var primaryUsedPercent: Double? {
-        windows.first?.usedPercent
+        windows.first?.usedPercent.safePercent
     }
 
     public var maxUsedPercent: Double? {
-        windows.map(\.usedPercent).max()
+        windows.map { $0.usedPercent.safePercent }.max()
+    }
+
+    /// Highest used percentage among windows that have not already passed their reset time.
+    public func activeMaxUsedPercent(relativeTo now: Date = Date()) -> Double? {
+        let active = windows.filter { !$0.isExpired(relativeTo: now) }
+        return active.map { $0.usedPercent.safePercent }.max()
     }
 }
 
 public struct UsageStoreSnapshot: Codable, Sendable, Equatable {
+    public static let currentSchemaVersion = 2
+
+    public let schemaVersion: Int
     public let snapshots: [AgentUsageSnapshot]
     public let lastUpdatedAt: Date
+    public let lastAttemptAt: Date?
 
-    public init(snapshots: [AgentUsageSnapshot], lastUpdatedAt: Date = Date()) {
+    public init(
+        snapshots: [AgentUsageSnapshot],
+        lastUpdatedAt: Date = Date(),
+        lastAttemptAt: Date? = nil,
+        schemaVersion: Int = UsageStoreSnapshot.currentSchemaVersion
+    ) {
+        self.schemaVersion = schemaVersion
         self.snapshots = snapshots
         self.lastUpdatedAt = lastUpdatedAt
+        self.lastAttemptAt = lastAttemptAt
     }
 
+    private enum CodingKeys: String, CodingKey {
+        case schemaVersion, snapshots, lastUpdatedAt, lastAttemptAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.schemaVersion = try container.decodeIfPresent(Int.self, forKey: .schemaVersion) ?? 1
+        self.snapshots = try container.decode([AgentUsageSnapshot].self, forKey: .snapshots)
+        self.lastUpdatedAt = try container.decode(Date.self, forKey: .lastUpdatedAt)
+        self.lastAttemptAt = try container.decodeIfPresent(Date.self, forKey: .lastAttemptAt)
+    }
+
+    /// Highest active used percentage across non-stale ready snapshots.
     public var highestUsedPercent: Double? {
+        highestActiveUsedPercent(relativeTo: Date())
+    }
+
+    public func highestActiveUsedPercent(relativeTo now: Date) -> Double? {
         snapshots
-            .filter { $0.state == .ready }
-            .compactMap(\.maxUsedPercent)
+            .filter { $0.state == .ready && !$0.isStale }
+            .compactMap { $0.activeMaxUsedPercent(relativeTo: now) }
+            .filter(\.isFinite)
             .max()
     }
 }
@@ -162,12 +293,7 @@ public enum RefreshInterval: Int, CaseIterable, Identifiable, Codable, Sendable 
     public var id: Int { rawValue }
 
     public var displayName: String {
-        switch self {
-        case .tenMinutes: return "10분마다"
-        case .thirtyMinutes: return "30분마다 (기본)"
-        case .sixtyMinutes: return "1시간마다"
-        case .manualOnly: return "수동 업데이트만"
-        }
+        L10n.intervalDisplayName(self, .ko)
     }
 
     public var timeInterval: TimeInterval? {
