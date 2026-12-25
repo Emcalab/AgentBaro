@@ -2,8 +2,8 @@ import Foundation
 
 public enum AppMetadata {
     public static let appName = "AgentBaro"
-    public static let version = "1.0.2"
-    public static let build = "3"
+    public static let version = "0.1.0"
+    public static let build = "1"
     public static let author = "Emcalab"
     public static let copyright = "Copyright © 2026 Emcalab"
     public static let licenseName = "MIT License"

@@ -81,7 +81,7 @@ struct UsageCoreCheckMain {
             ("UsageCollector does not overwrite fresher app-server cache with older local JSONL", testFresherCachePreservedOverOfflineFallback),
             ("UsageCollector does not mask non-transient errors with stale cache", testNonTransientErrorNotMasked),
             ("Localization covers all 4 languages, diagnostics, and dynamic durations", testLocalization),
-            ("AppMetadata exposes v1.0.2 (3) and MIT License", testAppMetadata),
+            ("AppMetadata exposes v0.1.0 (1) and MIT License", testAppMetadata),
             ("Privacy helper abbreviates home paths and redacts emails/tokens", testPrivacyRedaction),
             // Black-box Fake-CLI E2E Process/PTY/JSON-RPC QA checks
             ("E2E: CommandRunner handles missing binary cleanly without hanging readers", testE2EMissingBinary),
@@ -653,8 +653,8 @@ struct UsageCoreCheckMain {
 
     static func testAppMetadata() throws {
         try assertEqual(AppMetadata.appName, "AgentBaro", "appName")
-        try assertEqual(AppMetadata.version, "1.0.2", "version")
-        try assertEqual(AppMetadata.build, "3", "build")
+        try assertEqual(AppMetadata.version, "0.1.0", "version")
+        try assertEqual(AppMetadata.build, "1", "build")
         try assertEqual(AppMetadata.author, "Emcalab", "author")
         try assertEqual(AppMetadata.licenseName, "MIT License", "license")
         try assertTrue(AppMetadata.mitLicenseText.contains("Copyright (c) 2026 Emcalab"), "mit copyright")
